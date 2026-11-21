@@ -20,17 +20,40 @@ static FEED_QUIET: AtomicBool = AtomicBool::new(false);
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 pub fn is_interrupted() -> bool {
-    INTERRUPTED.load(Ordering::Relaxed)
+    INTERRUPTED.load(Ordering::SeqCst)
 }
 
 pub fn clear_interrupted() {
-    INTERRUPTED.store(false, Ordering::Relaxed);
+    INTERRUPTED.store(false, Ordering::SeqCst);
 }
 
 #[cfg(unix)]
 extern "C" fn handle_sigint(_: libc::c_int) {
-    INTERRUPTED.store(true, Ordering::Relaxed);
+    INTERRUPTED.store(true, Ordering::SeqCst);
 }
+
+#[cfg(unix)]
+fn check_stdin_ctrl_c() {
+    if !io::stdin().is_terminal() {
+        return;
+    }
+    let mut pfd = libc::pollfd {
+        fd: 0,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+        let mut buf = [0u8; 64];
+        let n = unsafe { libc::read(0, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        if n > 0 && buf[..n as usize].contains(&0x03) {
+            INTERRUPTED.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn check_stdin_ctrl_c() {}
 
 pub struct SigintGuard {
     #[cfg(unix)]
@@ -220,6 +243,7 @@ pub fn busy<T>(kind: AnimKind, label: &str, work: impl FnOnce() -> T) -> T {
         drop(guard);
 
         loop {
+            check_stdin_ctrl_c();
             if is_interrupted() {
                 break;
             }
@@ -523,12 +547,37 @@ impl FeedView {
     }
 
     pub fn toggle_last_tool(&mut self) -> bool {
-        for entry in self.entries.iter_mut().rev() {
-            if matches!(entry, FeedEntry::Tool { .. }) {
-                return entry.toggle();
+        let Some(last_idx) = self
+            .entries
+            .iter()
+            .rposition(|entry| matches!(entry, FeedEntry::Tool { .. }))
+        else {
+            return false;
+        };
+        let (last_expanded, last_is_error) = match self.entries[last_idx] {
+            FeedEntry::Tool {
+                expanded, is_error, ..
+            } => (expanded, is_error),
+            _ => return false,
+        };
+        if !last_is_error {
+            let mut start = last_idx;
+            while start > 0
+                && matches!(
+                    self.entries[start - 1],
+                    FeedEntry::Tool { expanded, is_error: false, .. } if expanded == last_expanded
+                )
+            {
+                start -= 1;
+            }
+            if last_idx - start + 1 > 2 {
+                for entry in &mut self.entries[start..=last_idx] {
+                    entry.toggle();
+                }
+                return true;
             }
         }
-        false
+        self.entries[last_idx].toggle()
     }
 
     pub fn scroll_up(&mut self, lines: usize) {
@@ -2357,5 +2406,31 @@ mod tests {
         assert!(!view.follow_tail);
         view.scroll_down(10, expanded.len(), 3);
         assert!(view.follow_tail);
+    }
+
+    #[test]
+    fn toggle_last_tool_toggles_multi_tool_group() {
+        let mut view = FeedView::new();
+        for name in ["read", "grep", "glob"] {
+            view.push(FeedEntry::Tool {
+                name: name.to_string(),
+                preview: "x".to_string(),
+                args_detail: "pat: x".to_string(),
+                result: "ok".to_string(),
+                elapsed: Duration::from_millis(1),
+                is_error: false,
+                expanded: false,
+            });
+        }
+        assert!(view.toggle_last_tool());
+        assert!(view
+            .entries
+            .iter()
+            .all(|e| matches!(e, FeedEntry::Tool { expanded: true, .. })));
+        assert!(view.toggle_last_tool());
+        assert!(view
+            .entries
+            .iter()
+            .all(|e| matches!(e, FeedEntry::Tool { expanded: false, .. })));
     }
 }
