@@ -809,7 +809,9 @@ fn cost_text(router: &Router) -> String {
         ));
         return lines.join("\n");
     }
-    if let Ok(models) = router.available_models() {
+    if let Ok(models) = ui::busy(ui::AnimKind::Fetch, "fetching pricing", || {
+        router.available_models()
+    }) {
         if let Some(pricing) = models
             .into_iter()
             .find(|model| model.id == route.model)
@@ -855,7 +857,9 @@ fn print_cost(router: &Router) {
         );
         return;
     }
-    if let Ok(models) = router.available_models() {
+    if let Ok(models) = ui::busy(ui::AnimKind::Fetch, "fetching pricing", || {
+        router.available_models()
+    }) {
         if let Some(pricing) = models
             .into_iter()
             .find(|model| model.id == route.model)
