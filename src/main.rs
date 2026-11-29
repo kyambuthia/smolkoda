@@ -70,7 +70,7 @@ fn main() {
         let target_provider = args
             .provider
             .clone()
-            .or_else(|| (args.prompt.len() == 1).then(|| args.prompt[0].clone()));
+            .or_else(|| (!args.prompt.is_empty()).then(|| args.prompt.join("-")));
         let non_interactive =
             !io::stdin().is_terminal() || args.api_key.is_some() || args.model.is_some();
         if let Some(provider) = target_provider.as_deref().filter(|_| non_interactive) {
@@ -407,7 +407,8 @@ fn repl(looper: &mut Looper, config: &mut Config, path: &Path) {
                 let mut status_msg: Option<(String, bool)> = None;
                 match result {
                     Ok(models) if models.is_empty() => {
-                        status_msg = Some(("No models returned by the provider.".to_string(), false));
+                        status_msg =
+                            Some(("No models returned by the provider.".to_string(), false));
                     }
                     Ok(models) => {
                         let current = looper.router.primary().model.clone();
@@ -941,7 +942,9 @@ mod tests {
         assert!(parse_args_from(["--max-tokens=0"].into_iter().map(str::to_string)).is_err());
         assert!(parse_args_from(["--temperature", "nan"].into_iter().map(str::to_string)).is_err());
         assert!(parse_args_from(["--temperature=inf"].into_iter().map(str::to_string)).is_err());
-        assert!(parse_args_from(["--temperature", "-0.5"].into_iter().map(str::to_string)).is_err());
+        assert!(
+            parse_args_from(["--temperature", "-0.5"].into_iter().map(str::to_string)).is_err()
+        );
         let ok = parse_args_from(
             ["--max-tokens", "128", "--temperature", "0.0"]
                 .into_iter()

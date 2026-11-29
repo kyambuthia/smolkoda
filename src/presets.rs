@@ -152,6 +152,19 @@ pub static PRESETS: &[Preset] = &[
         note: "OpenCode Zen gateway; includes free and paid models.",
     },
     Preset {
+        id: "opencode-go",
+        label: "OpenCode Go",
+        protocol: Protocol::OpenAi,
+        base_url: "https://opencode.ai/zen/go/v1",
+        default_model: "glm-5",
+        env: &["OPENCODE_API_KEY", "OPENCODE_GO_API_KEY", "OPENCODE_ZEN_API_KEY"],
+        auth: Auth::Bearer,
+        models: &["glm-5", "kimi-k2.5", "minimax-m2.5"],
+        headers: &[],
+        max_tokens_param: "max_tokens",
+        note: "OpenCode Go subscription gateway; requires an OpenCode API key.",
+    },
+    Preset {
         id: "google",
         label: "Google Gemini",
         protocol: Protocol::OpenAi,
@@ -365,6 +378,8 @@ pub static AUTO_ORDER: &[&str] = &[
     "anthropic",
     "openai",
     "openrouter",
+    "opencode",
+    "opencode-go",
     "runinfra",
     "google",
     "deepseek",
@@ -374,7 +389,13 @@ pub static AUTO_ORDER: &[&str] = &[
 ];
 
 pub fn find(id: &str) -> Option<&'static Preset> {
-    PRESETS.iter().find(|preset| preset.id == id)
+    let normalized = id.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+    let canonical = match normalized.as_str() {
+        "opencode-zen" | "zen" => "opencode",
+        "opencodego" | "go" => "opencode-go",
+        other => other,
+    };
+    PRESETS.iter().find(|preset| preset.id == canonical)
 }
 
 pub fn default_key_ref(preset: Option<&Preset>) -> Option<String> {
@@ -385,4 +406,19 @@ pub fn default_key_ref(preset: Option<&Preset>) -> Option<String> {
             .find(|name| crate::config::env_nonempty(name).is_some())
             .map(|name| format!("env:{name}"))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_resolves_opencode_zen_and_go_aliases() {
+        assert_eq!(find("opencode").map(|p| p.id), Some("opencode"));
+        assert_eq!(find("opencode-zen").map(|p| p.id), Some("opencode"));
+        assert_eq!(find("opencode zen").map(|p| p.id), Some("opencode"));
+        assert_eq!(find("opencode-go").map(|p| p.id), Some("opencode-go"));
+        assert_eq!(find("opencode go").map(|p| p.id), Some("opencode-go"));
+        assert_eq!(find("opencode_go").map(|p| p.id), Some("opencode-go"));
+    }
 }

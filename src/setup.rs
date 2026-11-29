@@ -184,8 +184,20 @@ pub fn setup_wizard(
             }
         } else {
             let env_hint = preset.env.first().copied().unwrap_or("VAR");
-            let prompt = format!("Paste API key (hidden; or env:{env_hint})");
+            let prompt = if preset.id == "opencode" {
+                format!("Paste API key (hidden; Enter for free/public, or env:{env_hint})")
+            } else {
+                format!("Paste API key (hidden; or env:{env_hint})")
+            };
             match ask_secret(&prompt, None) {
+                Some(value) if value.is_empty() && preset.id == "opencode" => {
+                    println!(
+                        "{}Using public access for OpenCode Zen free models.{}",
+                        ui::dim(),
+                        ui::reset()
+                    );
+                    "public".to_string()
+                }
                 Some(value) => value,
                 None => return Ok(false),
             }
@@ -246,10 +258,10 @@ pub fn setup_wizard(
     };
     if config.providers.contains_key(&name) {
         let confirm = ask(
-            &format!("Profile '{name}' exists; overwrite? (y/N)"),
-            Some("n"),
+            &format!("Profile '{name}' exists; overwrite? (Y/n)"),
+            Some("y"),
         );
-        if !matches!(confirm.as_deref(), Some("y") | Some("Y") | Some("yes")) {
+        if matches!(confirm.as_deref(), Some("n") | Some("N") | Some("no")) {
             return Ok(false);
         }
     }
@@ -353,8 +365,9 @@ pub fn setup_preset_non_interactive(
     api_key: Option<&str>,
     model: Option<&str>,
 ) -> Result<String, String> {
-    let preset = presets::find(provider)
-        .ok_or_else(|| format!("unknown preset '{provider}'; run --list-providers to see presets"))?;
+    let preset = presets::find(provider).ok_or_else(|| {
+        format!("unknown preset '{provider}'; run --list-providers to see presets")
+    })?;
 
     let existing_key = config
         .providers
@@ -371,6 +384,8 @@ pub fn setup_preset_non_interactive(
         key_ref
     } else if let Some(saved) = existing_key {
         saved
+    } else if preset.id == "opencode" {
+        "public".to_string()
     } else {
         let env_hint = preset.env.first().copied().unwrap_or("API_KEY");
         return Err(format!(
@@ -390,11 +405,7 @@ pub fn setup_preset_non_interactive(
         })
         .unwrap_or_else(|| preset.default_model.to_string());
 
-    let mut profile = config
-        .providers
-        .get(preset.id)
-        .cloned()
-        .unwrap_or_default();
+    let mut profile = config.providers.get(preset.id).cloned().unwrap_or_default();
     profile.preset = Some(preset.id.to_string());
     profile.base_url = Some(preset.base_url.to_string());
     profile.model = Some(chosen_model.clone());
@@ -545,10 +556,7 @@ mod tests {
 
     #[test]
     fn non_interactive_setup_saves_preset_with_explicit_key_and_model() {
-        let dir = std::env::temp_dir().join(format!(
-            "smolkoda-setup-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("smolkoda-setup-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("config.json");
         let mut config = Config::default();
