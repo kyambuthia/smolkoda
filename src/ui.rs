@@ -170,10 +170,26 @@ pub enum AnimKind {
 
 /// 20-step clockwise perimeter around a 6x6 pixel grid.
 const ORBIT_RING: [(usize, usize); 20] = [
-    (0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0),
-    (5, 1), (5, 2), (5, 3), (5, 4), (5, 5),
-    (4, 5), (3, 5), (2, 5), (1, 5), (0, 5),
-    (0, 4), (0, 3), (0, 2), (0, 1),
+    (0, 0),
+    (1, 0),
+    (2, 0),
+    (3, 0),
+    (4, 0),
+    (5, 0),
+    (5, 1),
+    (5, 2),
+    (5, 3),
+    (5, 4),
+    (5, 5),
+    (4, 5),
+    (3, 5),
+    (2, 5),
+    (1, 5),
+    (0, 5),
+    (0, 4),
+    (0, 3),
+    (0, 2),
+    (0, 1),
 ];
 
 /// Build a 6x6 pixel grid with a central 2x2 square and 4 orbiting pixel squares.
@@ -186,7 +202,7 @@ pub fn orbit_grid(tick: usize, kind: AnimKind) -> [[Option<u8>; 6]; 6] {
         AnimKind::Voice => (141, 135, 183, 141, 97),
     };
 
-    let core_color = if (tick / 6) % 2 == 0 { core_a } else { core_b };
+    let core_color = if (tick / 6) & 1 == 0 { core_a } else { core_b };
     for row in grid.iter_mut().take(4).skip(2) {
         for cell in row.iter_mut().take(4).skip(2) {
             *cell = Some(core_color);
@@ -226,12 +242,12 @@ pub fn render_orbit_frame(
     };
 
     let mut rows = [String::new(), String::new(), String::new()];
-    for row_idx in 0..3 {
+    for (row_idx, row_out) in rows.iter_mut().enumerate() {
         let top_y = row_idx * 2;
         let bot_y = top_y + 1;
         let mut line = String::from("  ");
-        for x in 0..6 {
-            match (grid[top_y][x], grid[bot_y][x]) {
+        for (&top, &bot) in grid[top_y].iter().zip(grid[bot_y].iter()) {
+            match (top, bot) {
                 (None, None) => line.push(' '),
                 (Some(t), None) => {
                     if colored {
@@ -271,7 +287,7 @@ pub fn render_orbit_frame(
             line.push_str(clipped.trim_end());
             line.push_str(reset());
         }
-        rows[row_idx] = line;
+        *row_out = line;
     }
     rows
 }
@@ -361,11 +377,7 @@ pub fn busy<T>(kind: AnimKind, label: &str, work: impl FnOnce() -> T) -> T {
                         } else {
                             let _ = write!(err, "\x1b[?2026h\x1b[?25l");
                         }
-                        let _ = write!(
-                            err,
-                            "{}\n{}\n{}\x1b[?2026l",
-                            rows[0], rows[1], rows[2]
-                        );
+                        let _ = write!(err, "{}\n{}\n{}\x1b[?2026l", rows[0], rows[1], rows[2]);
                     }
                     let _ = err.flush();
                     drawn_bg.store(true, Ordering::Relaxed);
@@ -411,7 +423,11 @@ pub fn busy<T>(kind: AnimKind, label: &str, work: impl FnOnce() -> T) -> T {
                     let (_, h) = terminal::size().unwrap_or((80, 24));
                     let top_row = h.saturating_sub(6);
                     for offset in 0..3u16 {
-                        let _ = queue!(err, MoveTo(0, top_row + offset), Clear(ClearType::CurrentLine));
+                        let _ = queue!(
+                            err,
+                            MoveTo(0, top_row + offset),
+                            Clear(ClearType::CurrentLine)
+                        );
                     }
                     let _ = err.flush();
                 } else {
@@ -2499,10 +2515,13 @@ mod tests {
             .iter()
             .all(|e| matches!(e, FeedEntry::Tool { expanded: true, .. })));
         assert!(view.toggle_last_tool());
-        assert!(view
-            .entries
-            .iter()
-            .all(|e| matches!(e, FeedEntry::Tool { expanded: false, .. })));
+        assert!(view.entries.iter().all(|e| matches!(
+            e,
+            FeedEntry::Tool {
+                expanded: false,
+                ..
+            }
+        )));
     }
 
     #[test]
