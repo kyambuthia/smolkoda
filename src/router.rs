@@ -220,8 +220,7 @@ impl Router {
                 }
                 match self.complete_route(route, feed, system, max_tokens, include_tools) {
                     Ok(blocks) => return Ok(blocks),
-                    Err((err, retry_after)) => {
-                        let retryable = is_retryable(&err);
+                    Err((err, retry_after, retryable)) => {
                         let is_rate_limit = err.starts_with("HTTP 429");
                         let max_retries = if is_rate_limit {
                             MAX_RATE_LIMIT_RETRIES
@@ -231,13 +230,6 @@ impl Router {
                         if retryable && attempt < max_retries {
                             let delay = retry_delay(attempt, retry_after, is_rate_limit);
                             attempt += 1;
-                            if is_rate_limit {
-                                eprintln!(
-                                    "rate limited by {}, retrying in {}s...",
-                                    route.name,
-                                    delay.as_secs()
-                                );
-                            }
                             if sleep_interruptible(delay) {
                                 return Err("interrupted".to_string());
                             }
@@ -262,7 +254,7 @@ impl Router {
         system: &str,
         max_tokens: Option<u32>,
         include_tools: bool,
-    ) -> Result<Vec<Block>, (String, Option<u64>)> {
+    ) -> Result<Vec<Block>, (String, Option<u64>, bool)> {
         let url = endpoint(route);
         let token_limit = max_tokens.unwrap_or(route.max_tokens);
         let mut body = match route.protocol {
@@ -316,17 +308,21 @@ impl Router {
             Err(ureq::Error::Status(code, response)) => {
                 let retry_after = parse_retry_after(response.header("retry-after"));
                 let body = response.into_string().unwrap_or_default();
-                return Err((format_http_error(code, &body), retry_after));
+                let formatted = format_http_error(code, &body);
+                let retryable = should_retry_http(code, &body, &formatted, retry_after);
+                return Err((formatted, retry_after, retryable));
             }
             Err(ureq::Error::Transport(err)) => {
-                return Err((format!("connection failed: {err}"), None));
+                let formatted = format_transport_error(&err);
+                let retryable = is_retryable(&formatted);
+                return Err((formatted, None, retryable));
             }
         };
         let data: Value = response
             .into_json()
-            .map_err(|err| (format!("invalid JSON from provider: {err}"), None))?;
+            .map_err(|err| (format!("invalid JSON from provider: {err}"), None, false))?;
         self.parse_response(route.protocol, &data)
-            .map_err(|err| (err, None))
+            .map_err(|err| (err, None, false))
     }
 
     fn parse_response(&self, protocol: Protocol, data: &Value) -> Result<Vec<Block>, String> {
@@ -543,7 +539,7 @@ pub fn fetch_models(
             return Err(format_http_error(code, &body));
         }
         Err(ureq::Error::Transport(err)) => {
-            return Err(format!("connection failed: {err}"));
+            return Err(format_transport_error(&err));
         }
     };
     let data: Value = response
@@ -738,21 +734,19 @@ fn apply_auth(request: ureq::Request, auth: Auth, api_key: &str) -> ureq::Reques
 }
 
 fn parse_retry_after(header: Option<&str>) -> Option<u64> {
-    header?
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .map(|secs| secs.clamp(1, 60))
+    header?.trim().parse::<u64>().ok()
 }
 
 fn retry_delay(attempt: u32, retry_after: Option<u64>, is_rate_limit: bool) -> Duration {
-    let secs = retry_after.unwrap_or_else(|| {
-        if is_rate_limit {
-            (2u64 << attempt).min(30)
-        } else {
-            (1u64 << attempt).min(8)
-        }
-    });
+    let secs = retry_after
+        .map(|secs| secs.clamp(1, 60))
+        .unwrap_or_else(|| {
+            if is_rate_limit {
+                (2u64 << attempt).min(30)
+            } else {
+                (1u64 << attempt).min(8)
+            }
+        });
     Duration::from_secs(secs)
 }
 
@@ -768,19 +762,48 @@ fn sleep_interruptible(total: Duration) -> bool {
     crate::ui::is_interrupted()
 }
 
+fn is_quota_exhausted(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("freeusagelimiterror")
+        || lower.contains("insufficient_quota")
+        || lower.contains("quota")
+        || lower.contains("billing")
+}
+
+fn should_retry_http(code: u16, body: &str, formatted: &str, retry_after: Option<u64>) -> bool {
+    if code == 429 {
+        return !retry_after.is_some_and(|secs| secs > 60) && !is_quota_exhausted(body);
+    }
+    is_retryable(formatted)
+}
+
 fn is_retryable(error: &str) -> bool {
+    if error.starts_with("HTTP 429") && is_quota_exhausted(error) {
+        return false;
+    }
     error.starts_with("HTTP 429")
         || error.starts_with("HTTP 5")
         || error.contains("connection failed")
         || error.contains("timed out")
 }
 
+fn format_transport_error(err: &ureq::Transport) -> String {
+    format!("connection failed: {err} — check base_url (/config) or increase SMOLKODA_TIMEOUT")
+}
+
 pub(crate) fn format_http_error(code: u16, body: &str) -> String {
     let detail = extract_error(body);
-    if code == 401 || code == 403 {
-        format!("HTTP {code}: {detail} — check your API key (run /provider to reconfigure)")
-    } else {
-        format!("HTTP {code}: {detail}")
+    match code {
+        401 | 403 => {
+            format!("HTTP {code}: {detail} — check your API key (run /provider to reconfigure)")
+        }
+        404 => format!(
+            "HTTP {code}: {detail} — check the model ID (/model or --model) and base_url (/config)"
+        ),
+        429 => format!(
+            "HTTP {code}: {detail} — rate limit or quota reached; try another model (/model) or provider (/provider)"
+        ),
+        _ => format!("HTTP {code}: {detail}"),
     }
 }
 
@@ -1061,5 +1084,47 @@ mod tests {
             models[1].display_label(),
             "claude-fable-5 (expensive · $10.00/$50.00 per 1M)"
         );
+    }
+
+    #[test]
+    fn rate_limit_fail_fast_on_quota_and_long_retry_after() {
+        let quota_body =
+            r#"{"error":{"type":"FreeUsageLimitError","message":"Free usage limit exceeded"}}"#;
+        let quota_msg = format_http_error(429, quota_body);
+        assert!(quota_msg.contains("Free usage limit exceeded"));
+        assert!(quota_msg.contains("/model"));
+        assert!(quota_msg.contains("/provider"));
+        assert!(!should_retry_http(429, quota_body, &quota_msg, None));
+        assert!(!should_retry_http(
+            429,
+            r#"{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}"#,
+            "HTTP 429: You exceeded your current quota",
+            None
+        ));
+        assert!(!should_retry_http(
+            429,
+            r#"{"error":{"message":"Please check your billing details"}}"#,
+            "HTTP 429: Please check your billing details",
+            None
+        ));
+
+        let transient_msg = format_http_error(429, r#"{"error":{"message":"slow down"}}"#);
+        assert!(should_retry_http(429, "slow down", &transient_msg, Some(5)));
+        assert!(!should_retry_http(
+            429,
+            "slow down",
+            &transient_msg,
+            Some(120)
+        ));
+        assert_eq!(parse_retry_after(Some("120")), Some(120));
+    }
+
+    #[test]
+    fn not_found_error_includes_model_and_base_url_hints() {
+        let msg = format_http_error(404, r#"{"error":{"message":"model not found"}}"#);
+        assert!(msg.contains("HTTP 404: model not found"));
+        assert!(msg.contains("/model"));
+        assert!(msg.contains("--model"));
+        assert!(msg.contains("/config"));
     }
 }
