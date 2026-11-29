@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.2
+
+- Render a compact 4×4 Braille pixel-orbit loading animation directly inside `PromptDock`, restoring full `FeedView` viewport height.
+- Add `Shift+↑/↓`, `Ctrl+↑/↓`, `Alt+↑/↓`, `Ctrl+B`/`Ctrl+F`, and `Ctrl+Home`/`Ctrl+End` feed scrolling with a `· ↑ scrolled` indicator.
+- Visually differentiate user prompts (`▌ you › ...` in cyan) from assistant responses (`◆ ...` in green with fenced code blocks).
+
 ## 0.3.1
 
 - Add `opencode-go` (`https://opencode.ai/zen/go/v1`) preset, `opencode-zen` / `opencode-go` aliases, and `public` free-tier fallback for OpenCode Zen.
