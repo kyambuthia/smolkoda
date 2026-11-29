@@ -168,32 +168,112 @@ pub enum AnimKind {
     Voice,
 }
 
-const BAYER_4X4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+/// 20-step clockwise perimeter around a 6x6 pixel grid.
+const ORBIT_RING: [(usize, usize); 20] = [
+    (0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0),
+    (5, 1), (5, 2), (5, 3), (5, 4), (5, 5),
+    (4, 5), (3, 5), (2, 5), (1, 5), (0, 5),
+    (0, 4), (0, 3), (0, 2), (0, 1),
+];
 
-/// Pure time-based Bayer dither frame generator with distinct motion per state.
-pub fn dither_frame(t_ms: u64, width: usize, _kind: AnimKind, utf8: bool) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    let ramp: &[char] = if !utf8 {
-        &[' ', '.', ':', '-', '=', '+', '*', '#']
-    } else {
-        &[' ', '▫', '▪', '■']
+/// Build a 6x6 pixel grid with a central 2x2 square and 4 orbiting pixel squares.
+pub fn orbit_grid(tick: usize, kind: AnimKind) -> [[Option<u8>; 6]; 6] {
+    let mut grid = [[None; 6]; 6];
+    let (core_a, core_b, head_c, trail1_c, trail2_c) = match kind {
+        AnimKind::Think => (75, 69, 159, 75, 61),
+        AnimKind::Tool => (214, 178, 229, 214, 136),
+        AnimKind::Fetch => (45, 39, 123, 45, 31),
+        AnimKind::Voice => (141, 135, 183, 141, 97),
     };
-    let phase = (t_ms / 50) as usize;
-    let bayer_y = ((t_ms / 100) % 4) as usize;
-    let period = width.max(12);
 
-    let mut out = String::with_capacity(width * 3);
-    for x in 0..width {
-        let dist = (phase + period - (x % period)) % period;
-        let level = if dist < 8 { 63 - dist * 7 } else { 4 };
-        let threshold = usize::from(BAYER_4X4[bayer_y][x % 4]) * 4;
-        let dithered = (level + threshold).saturating_sub(24).min(63);
-        let idx = (dithered * (ramp.len() - 1)) / 63;
-        out.push(ramp[idx]);
+    let core_color = if (tick / 6) % 2 == 0 { core_a } else { core_b };
+    for row in grid.iter_mut().take(4).skip(2) {
+        for cell in row.iter_mut().take(4).skip(2) {
+            *cell = Some(core_color);
+        }
     }
-    out
+
+    let head = tick % ORBIT_RING.len();
+    for quarter in 0..4 {
+        let base = (head + quarter * 5) % ORBIT_RING.len();
+        let trail1 = (base + ORBIT_RING.len() - 1) % ORBIT_RING.len();
+        let trail2 = (base + ORBIT_RING.len() - 2) % ORBIT_RING.len();
+
+        let (x2, y2) = ORBIT_RING[trail2];
+        grid[y2][x2] = Some(trail2_c);
+        let (x1, y1) = ORBIT_RING[trail1];
+        grid[y1][x1] = Some(trail1_c);
+        let (x0, y0) = ORBIT_RING[base];
+        grid[y0][x0] = Some(head_c);
+    }
+
+    grid
+}
+
+pub fn render_orbit_frame(
+    tick: usize,
+    kind: AnimKind,
+    label: &str,
+    width: usize,
+    utf8: bool,
+) -> [String; 3] {
+    let grid = orbit_grid(tick, kind);
+    let colored = color_enabled();
+    let (top_ch, bot_ch, full_ch) = if utf8 {
+        ('▀', '▄', '█')
+    } else {
+        ('^', 'v', '#')
+    };
+
+    let mut rows = [String::new(), String::new(), String::new()];
+    for row_idx in 0..3 {
+        let top_y = row_idx * 2;
+        let bot_y = top_y + 1;
+        let mut line = String::from("  ");
+        for x in 0..6 {
+            match (grid[top_y][x], grid[bot_y][x]) {
+                (None, None) => line.push(' '),
+                (Some(t), None) => {
+                    if colored {
+                        line.push_str(&format!("\x1b[38;5;{t}m{top_ch}\x1b[0m"));
+                    } else {
+                        line.push(top_ch);
+                    }
+                }
+                (None, Some(b)) => {
+                    if colored {
+                        line.push_str(&format!("\x1b[38;5;{b}m{bot_ch}\x1b[0m"));
+                    } else {
+                        line.push(bot_ch);
+                    }
+                }
+                (Some(t), Some(b)) if t == b => {
+                    if colored {
+                        line.push_str(&format!("\x1b[38;5;{t}m{full_ch}\x1b[0m"));
+                    } else {
+                        line.push(full_ch);
+                    }
+                }
+                (Some(t), Some(b)) => {
+                    if colored {
+                        line.push_str(&format!("\x1b[38;5;{t};48;5;{b}m{top_ch}\x1b[0m"));
+                    } else {
+                        line.push(full_ch);
+                    }
+                }
+            }
+        }
+        if row_idx == 1 && width > 12 {
+            let max_label = width.saturating_sub(10);
+            let clipped = clip_line(label, max_label);
+            line.push_str("  ");
+            line.push_str(dim());
+            line.push_str(clipped.trim_end());
+            line.push_str(reset());
+        }
+        rows[row_idx] = line;
+    }
+    rows
 }
 
 fn anim_enabled() -> bool {
@@ -242,13 +322,13 @@ pub fn busy<T>(kind: AnimKind, label: &str, work: impl FnOnce() -> T) -> T {
         }
         drop(guard);
 
+        let mut tick = 0usize;
         loop {
             check_stdin_ctrl_c();
             if is_interrupted() {
                 break;
             }
             let elapsed = start.elapsed();
-            let t_ms = elapsed.as_millis() as u64;
             let width = terminal::size()
                 .map(|(w, _)| usize::from(w))
                 .unwrap_or(80)
@@ -260,43 +340,44 @@ pub fn busy<T>(kind: AnimKind, label: &str, work: impl FnOnce() -> T) -> T {
                 String::new()
             };
             let label_full = format!("{bg_label}{suffix}");
-            let label_max = (width / 2).max(12).min(width);
-            let label_clipped = clip_line(&label_full, label_max);
-            let label_trim = label_clipped.trim_end();
-            let label_len = label_trim.chars().count();
-            let bar_width = width.saturating_sub(label_len + 1);
-            let bar = dither_frame(t_ms, bar_width, kind, utf8);
+            let rows = render_orbit_frame(tick, kind, &label_full, width, utf8);
 
             if let Ok(active) = STATUS_MUTEX.lock() {
                 if active.is_some() {
                     let mut err = io::stderr().lock();
+                    let was_drawn = drawn_bg.load(Ordering::Relaxed);
                     if is_feed_quiet() {
                         let (_, h) = terminal::size().unwrap_or((80, 24));
-                        let status_row = h.saturating_sub(4);
-                        let _ = queue!(err, MoveTo(0, status_row));
+                        let top_row = h.saturating_sub(6);
+                        let _ = write!(err, "\x1b[?2026h");
+                        for (idx, row) in rows.iter().enumerate() {
+                            let _ = queue!(err, MoveTo(0, top_row + idx as u16));
+                            let _ = write!(err, "{row}\x1b[K");
+                        }
+                        let _ = write!(err, "\x1b[?2026l");
                     } else {
-                        let _ = write!(err, "\r");
+                        if was_drawn {
+                            let _ = write!(err, "\x1b[?2026h\x1b[2A\r\x1b[J");
+                        } else {
+                            let _ = write!(err, "\x1b[?2026h\x1b[?25l");
+                        }
+                        let _ = write!(
+                            err,
+                            "{}\n{}\n{}\x1b[?2026l",
+                            rows[0], rows[1], rows[2]
+                        );
                     }
-                    let _ = write!(
-                        err,
-                        "{}{}{} {}{}{}\x1b[K",
-                        dim(),
-                        label_trim,
-                        reset(),
-                        cyan(),
-                        bar,
-                        reset()
-                    );
                     let _ = err.flush();
                     drawn_bg.store(true, Ordering::Relaxed);
                 }
             }
 
+            tick = tick.wrapping_add(1);
             let guard = match lock.lock() {
                 Ok(g) => g,
                 Err(_) => break,
             };
-            let (guard, _) = match cvar.wait_timeout(guard, Duration::from_millis(60)) {
+            let (guard, _) = match cvar.wait_timeout(guard, Duration::from_millis(75)) {
                 Ok(res) => res,
                 Err(_) => break,
             };
@@ -328,10 +409,13 @@ pub fn busy<T>(kind: AnimKind, label: &str, work: impl FnOnce() -> T) -> T {
                 let mut err = io::stderr().lock();
                 if is_feed_quiet() {
                     let (_, h) = terminal::size().unwrap_or((80, 24));
-                    let status_row = h.saturating_sub(4);
-                    let _ = execute!(err, MoveTo(0, status_row), Clear(ClearType::CurrentLine));
+                    let top_row = h.saturating_sub(6);
+                    for offset in 0..3u16 {
+                        let _ = queue!(err, MoveTo(0, top_row + offset), Clear(ClearType::CurrentLine));
+                    }
+                    let _ = err.flush();
                 } else {
-                    let _ = write!(err, "\r\x1b[2K");
+                    let _ = write!(err, "\x1b[2A\r\x1b[J\x1b[?25h");
                     let _ = err.flush();
                 }
             }
@@ -1047,7 +1131,7 @@ impl PromptDock {
 
     fn render(&mut self, input: &str, cursor: usize) {
         let (width, height) = terminal::size().unwrap_or((80, 24));
-        let viewport = height.saturating_sub(4).max(1);
+        let viewport = height.saturating_sub(6).max(1);
         let _ = self.feed.render_into(width, viewport);
         self.draw_box(input, cursor, width, height);
     }
@@ -1215,12 +1299,12 @@ impl PromptDock {
                         }
                         KeyCode::PageUp => {
                             let (_, height) = terminal::size().unwrap_or((80, 24));
-                            let vp = usize::from(height.saturating_sub(4).max(1));
+                            let vp = usize::from(height.saturating_sub(6).max(1));
                             self.feed.scroll_up(vp.max(1));
                         }
                         KeyCode::PageDown => {
                             let (w, height) = terminal::size().unwrap_or((80, 24));
-                            let vp = usize::from(height.saturating_sub(4).max(1));
+                            let vp = usize::from(height.saturating_sub(6).max(1));
                             let total = self
                                 .feed
                                 .build_lines(
@@ -2329,19 +2413,6 @@ mod tests {
     }
 
     #[test]
-    fn dither_frame_produces_exact_width_and_changes_over_time() {
-        let a = dither_frame(0, 12, AnimKind::Tool, true);
-        let b = dither_frame(240, 12, AnimKind::Tool, true);
-        assert_eq!(a.chars().count(), 12);
-        assert_eq!(b.chars().count(), 12);
-        assert_ne!(a, b);
-
-        let ascii = dither_frame(120, 10, AnimKind::Think, false);
-        assert_eq!(ascii.chars().count(), 10);
-        assert!(ascii.is_ascii());
-    }
-
-    #[test]
     fn sanitize_strips_ansi_escapes_and_control_chars() {
         let raw = "hello\x1b[31m world\x1b[0m\r\n\t\x07ok";
         assert_eq!(sanitize(raw), "hello world\n\tok");
@@ -2432,5 +2503,21 @@ mod tests {
             .entries
             .iter()
             .all(|e| matches!(e, FeedEntry::Tool { expanded: false, .. })));
+    }
+
+    #[test]
+    fn orbit_grid_has_center_square_and_rotating_perimeter() {
+        let g0 = orbit_grid(0, AnimKind::Think);
+        let g1 = orbit_grid(1, AnimKind::Think);
+        for y in 2..4 {
+            for x in 2..4 {
+                assert!(g0[y][x].is_some());
+                assert!(g1[y][x].is_some());
+            }
+        }
+        assert_ne!(g0, g1);
+
+        let rows = render_orbit_frame(0, AnimKind::Think, "thinking 0.5s", 80, true);
+        assert!(rows[1].contains("thinking 0.5s"));
     }
 }
