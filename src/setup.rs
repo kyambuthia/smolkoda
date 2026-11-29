@@ -306,8 +306,6 @@ pub fn setup_wizard(
     let missing_key = auth != Auth::None && config::resolve_secret(&key).is_empty();
     if missing_key {
         ui::warn("No API key found; set it before chatting.");
-    } else if is_preset {
-        println!("Run `smolkoda --test` to verify the connection.");
     } else if matches!(
         ask("Test connection now? (Y/n)", Some("y")).as_deref(),
         Some("y") | Some("Y") | Some("yes")

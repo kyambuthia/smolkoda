@@ -200,34 +200,40 @@ fn build_router(settings: &Settings, config: &Config) -> Router {
     Router::new(routes)
 }
 
+pub(crate) fn probe_connection(router: &Router) -> Result<String, String> {
+    let settings = router.primary();
+    let label = format!("testing {}", settings.name);
+    let mut feed = Feed::default();
+    feed.push_user("Reply with exactly: OK");
+    let blocks = ui::busy(ui::AnimKind::Fetch, &label, || {
+        router.complete_with_tools(&feed, "", Some(256), false)
+    })?;
+    let text = blocks
+        .iter()
+        .filter_map(|block| match block {
+            Block::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    Ok(if text.is_empty() {
+        "connected".to_string()
+    } else {
+        format!("connected - {}", text.chars().take(80).collect::<String>())
+    })
+}
+
 pub(crate) fn test_connection(router: &Router) -> bool {
     let settings = router.primary();
     ui::info(&format!(
-        "testing {} -> {} ...",
+        "testing {} ({}) -> {} ...",
         settings.name,
+        settings.model,
         config::endpoint(settings)
     ));
-    let mut feed = Feed::default();
-    feed.push_user("Reply with exactly: OK");
-    match router.complete_with_tools(&feed, "", Some(256), false) {
-        Ok(blocks) => {
-            let text = blocks
-                .iter()
-                .filter_map(|block| match block {
-                    Block::Text(text) => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            println!(
-                "{}connected{}",
-                ui::green(),
-                if text.is_empty() {
-                    String::new()
-                } else {
-                    format!(" - {}", text.chars().take(80).collect::<String>())
-                }
-            );
+    match probe_connection(router) {
+        Ok(msg) => {
+            println!("{}{}{}", ui::green(), msg, ui::reset());
             true
         }
         Err(err) => {
