@@ -113,6 +113,8 @@ pub struct SessionUsage {
     pub has_reported_cost: bool,
 }
 
+type ModelsCache = std::sync::Arc<std::sync::Mutex<Option<(String, Vec<ModelInfo>)>>>;
+
 #[derive(Clone)]
 pub struct Router {
     routes: Vec<Settings>,
@@ -122,6 +124,7 @@ pub struct Router {
     output_tokens: std::sync::Arc<AtomicU64>,
     reported_cost_nanodollars: std::sync::Arc<AtomicU64>,
     reported_cost_calls: std::sync::Arc<AtomicU64>,
+    models_cache: ModelsCache,
 }
 
 impl Router {
@@ -137,6 +140,7 @@ impl Router {
             output_tokens: std::sync::Arc::new(AtomicU64::new(0)),
             reported_cost_nanodollars: std::sync::Arc::new(AtomicU64::new(0)),
             reported_cost_calls: std::sync::Arc::new(AtomicU64::new(0)),
+            models_cache: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -157,13 +161,25 @@ impl Router {
 
     pub fn available_models(&self) -> Result<Vec<ModelInfo>, String> {
         let route = self.primary();
-        fetch_models(
+        let cache_key = format!("{}:{}", route.name, route.base_url);
+        if let Ok(guard) = self.models_cache.lock() {
+            if let Some((key, cached)) = guard.as_ref() {
+                if key == &cache_key {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+        let models = fetch_models(
             &route.base_url,
             route.auth,
             &route.api_key,
             &route.headers,
             route.timeout,
-        )
+        )?;
+        if let Ok(mut guard) = self.models_cache.lock() {
+            *guard = Some((cache_key, models.clone()));
+        }
+        Ok(models)
     }
 
     pub fn usage(&self) -> SessionUsage {
