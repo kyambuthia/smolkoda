@@ -533,11 +533,77 @@ enum LineStyle {
     Error,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpanStyle {
+    Default,
+    Bold,
+    Code,
+    Dim,
+    Red,
+    Green,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StyledSpan {
+    text: String,
+    style: SpanStyle,
+}
+
+impl StyledSpan {
+    fn new(text: impl Into<String>, style: SpanStyle) -> Self {
+        Self {
+            text: text.into(),
+            style,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct RenderedLine {
     text: String,
     style: LineStyle,
     entry_idx: Option<usize>,
+    spans: Vec<StyledSpan>,
+}
+
+impl RenderedLine {
+    fn plain(text: String, style: LineStyle, entry_idx: Option<usize>) -> Self {
+        Self {
+            text,
+            style,
+            entry_idx,
+            spans: Vec::new(),
+        }
+    }
+
+    fn from_spans(spans: Vec<StyledSpan>, style: LineStyle, entry_idx: Option<usize>) -> Self {
+        let text = spans.iter().map(|s| s.text.as_str()).collect();
+        Self {
+            text,
+            style,
+            entry_idx,
+            spans,
+        }
+    }
+}
+
+fn push_merged_span(spans: &mut Vec<StyledSpan>, text: &str, style: SpanStyle) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = spans.last_mut() {
+        if last.style == style {
+            last.text.push_str(text);
+            return;
+        }
+    }
+    spans.push(StyledSpan::new(text, style));
+}
+
+fn extend_merged_spans(target: &mut Vec<StyledSpan>, extra: Vec<StyledSpan>) {
+    for span in extra {
+        push_merged_span(target, &span.text, span.style);
+    }
 }
 
 fn wrap_text(text: &str, width: usize) -> Vec<String> {
@@ -550,18 +616,75 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
             out.push(String::new());
             continue;
         }
-        let mut current = String::new();
-        let mut count = 0usize;
-        for ch in raw_line.chars() {
-            if count >= width {
+        if raw_line.chars().count() <= width {
+            out.push(raw_line.to_string());
+            continue;
+        }
+        let indent_len = raw_line.len() - raw_line.trim_start().len();
+        let (leading, rest) = raw_line.split_at(indent_len);
+        let mut current = leading.to_string();
+        let mut count = current.chars().count();
+        let mut has_word = false;
+
+        for word in rest.split_whitespace() {
+            let wlen = word.chars().count();
+            if !has_word {
+                if count + wlen <= width {
+                    current.push_str(word);
+                    count += wlen;
+                    has_word = true;
+                } else if wlen <= width {
+                    if !current.is_empty() {
+                        out.push(current);
+                        current = String::new();
+                    }
+                    current.push_str(word);
+                    count = wlen;
+                    has_word = true;
+                } else {
+                    if count >= width {
+                        out.push(current);
+                        current = String::new();
+                        count = 0;
+                    }
+                    for ch in word.chars() {
+                        if count >= width {
+                            out.push(current);
+                            current = String::new();
+                            count = 0;
+                        }
+                        current.push(ch);
+                        count += 1;
+                    }
+                    has_word = true;
+                }
+            } else if count + 1 + wlen <= width {
+                current.push(' ');
+                current.push_str(word);
+                count += 1 + wlen;
+            } else {
                 out.push(current);
                 current = String::new();
                 count = 0;
+                if wlen <= width {
+                    current.push_str(word);
+                    count = wlen;
+                } else {
+                    for ch in word.chars() {
+                        if count >= width {
+                            out.push(current);
+                            current = String::new();
+                            count = 0;
+                        }
+                        current.push(ch);
+                        count += 1;
+                    }
+                }
             }
-            current.push(ch);
-            count += 1;
         }
-        out.push(current);
+        if !current.is_empty() {
+            out.push(current);
+        }
     }
     if out.is_empty() {
         out.push(String::new());
@@ -569,8 +692,181 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
     out
 }
 
-fn strip_inline_md(text: &str) -> String {
-    text.replace("**", "").replace('`', "")
+fn parse_inline_md(text: &str, base_style: SpanStyle) -> Vec<StyledSpan> {
+    let mut spans = Vec::new();
+    let mut buf = String::new();
+    let mut i = 0usize;
+    while i < text.len() {
+        let rest = &text[i..];
+        if let Some(after_bold) = rest.strip_prefix("**") {
+            if let Some(end) = after_bold.find("**") {
+                if end > 0 {
+                    push_merged_span(&mut spans, &buf, base_style);
+                    buf.clear();
+                    push_merged_span(&mut spans, &after_bold[..end], SpanStyle::Bold);
+                    i += 2 + end + 2;
+                    continue;
+                }
+            }
+        }
+        if let Some(after_code) = rest.strip_prefix('`') {
+            if let Some(end) = after_code.find('`') {
+                if end > 0 {
+                    push_merged_span(&mut spans, &buf, base_style);
+                    buf.clear();
+                    push_merged_span(&mut spans, &after_code[..end], SpanStyle::Code);
+                    i += 1 + end + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = rest.chars().next().expect("non-empty slice");
+        buf.push(ch);
+        i += ch.len_utf8();
+    }
+    push_merged_span(&mut spans, &buf, base_style);
+    spans
+}
+
+fn wrap_spans(spans: &[StyledSpan], width: usize) -> Vec<Vec<StyledSpan>> {
+    if width == 0 {
+        return vec![Vec::new()];
+    }
+    let total_chars: usize = spans.iter().map(|s| s.text.chars().count()).sum();
+    if total_chars == 0 {
+        return vec![Vec::new()];
+    }
+    if total_chars <= width {
+        return vec![spans.to_vec()];
+    }
+
+    let flat: Vec<(char, SpanStyle)> = spans
+        .iter()
+        .flat_map(|s| s.text.chars().map(move |c| (c, s.style)))
+        .collect();
+
+    let mut idx = 0usize;
+    while idx < flat.len() && flat[idx].0.is_whitespace() {
+        idx += 1;
+    }
+
+    let mut out: Vec<Vec<StyledSpan>> = Vec::new();
+    let mut current: Vec<StyledSpan> = Vec::new();
+    let mut count = 0usize;
+    for &(ch, style) in &flat[..idx] {
+        let mut s = [0u8; 4];
+        push_merged_span(&mut current, ch.encode_utf8(&mut s), style);
+        count += 1;
+    }
+    let mut has_word = false;
+
+    while idx < flat.len() {
+        while idx < flat.len() && flat[idx].0.is_whitespace() {
+            idx += 1;
+        }
+        if idx >= flat.len() {
+            break;
+        }
+        let word_start = idx;
+        while idx < flat.len() && !flat[idx].0.is_whitespace() {
+            idx += 1;
+        }
+        let word = &flat[word_start..idx];
+        let wlen = word.len();
+
+        let push_word = |line: &mut Vec<StyledSpan>, cnt: &mut usize, w: &[(char, SpanStyle)]| {
+            for &(ch, style) in w {
+                let mut s = [0u8; 4];
+                push_merged_span(line, ch.encode_utf8(&mut s), style);
+            }
+            *cnt += w.len();
+        };
+
+        let push_word_split = |out: &mut Vec<Vec<StyledSpan>>,
+                               line: &mut Vec<StyledSpan>,
+                               cnt: &mut usize,
+                               w: &[(char, SpanStyle)]| {
+            for &(ch, style) in w {
+                if *cnt >= width {
+                    out.push(std::mem::take(line));
+                    *cnt = 0;
+                }
+                let mut s = [0u8; 4];
+                push_merged_span(line, ch.encode_utf8(&mut s), style);
+                *cnt += 1;
+            }
+        };
+
+        if !has_word {
+            if count + wlen <= width {
+                push_word(&mut current, &mut count, word);
+            } else if wlen <= width {
+                if !current.is_empty() {
+                    out.push(std::mem::take(&mut current));
+                    count = 0;
+                }
+                push_word(&mut current, &mut count, word);
+            } else {
+                if count >= width {
+                    out.push(std::mem::take(&mut current));
+                    count = 0;
+                }
+                push_word_split(&mut out, &mut current, &mut count, word);
+            }
+            has_word = true;
+        } else if count + 1 + wlen <= width {
+            push_merged_span(&mut current, " ", SpanStyle::Default);
+            count += 1;
+            push_word(&mut current, &mut count, word);
+        } else {
+            out.push(std::mem::take(&mut current));
+            count = 0;
+            if wlen <= width {
+                push_word(&mut current, &mut count, word);
+            } else {
+                push_word_split(&mut out, &mut current, &mut count, word);
+            }
+        }
+    }
+
+    if !current.is_empty() || out.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
+fn parse_heading(trimmed: &str) -> Option<&str> {
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if (1..=3).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+        Some(&trimmed[hashes + 1..])
+    } else {
+        None
+    }
+}
+
+fn split_numbered_list(trimmed: &str) -> Option<(&str, &str)> {
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 && trimmed[digits..].starts_with(". ") {
+        let prefix_len = digits + 2;
+        Some((&trimmed[..prefix_len], &trimmed[prefix_len..]))
+    } else {
+        None
+    }
+}
+
+fn split_read_line_prefix(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim_start_matches(' ');
+    let digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let after_digits = &trimmed[digits..];
+    if after_digits.starts_with("| ") {
+        let prefix_len = (raw.len() - trimmed.len()) + digits + 2;
+        Some((&raw[..prefix_len], &raw[prefix_len..]))
+    } else {
+        None
+    }
 }
 
 fn format_duration_short(elapsed: Duration) -> String {
@@ -718,11 +1014,11 @@ impl FeedView {
                     )
                     .trim_end()
                     .to_string();
-                    lines.push(RenderedLine {
+                    lines.push(RenderedLine::plain(
                         text,
-                        style: LineStyle::ToolCollapsed,
-                        entry_idx: Some(end - 1),
-                    });
+                        LineStyle::ToolCollapsed,
+                        Some(end - 1),
+                    ));
                     idx = end;
                     continue;
                 }
@@ -730,28 +1026,24 @@ impl FeedView {
 
             match &self.entries[idx] {
                 FeedEntry::Banner { model, provider } => {
-                    lines.push(RenderedLine {
-                        text: format!("{tl} smolkoda v{}", env!("CARGO_PKG_VERSION")),
-                        style: LineStyle::Bold,
-                        entry_idx: None,
-                    });
-                    lines.push(RenderedLine {
-                        text: format!("{vt} {model} {dot} {provider}"),
-                        style: LineStyle::Dim,
-                        entry_idx: None,
-                    });
-                    lines.push(RenderedLine {
-                        text: format!("{bl} /help {dot} /model {dot} /cost {dot} /quit"),
-                        style: LineStyle::Dim,
-                        entry_idx: None,
-                    });
+                    lines.push(RenderedLine::plain(
+                        format!("{tl} smolkoda v{}", env!("CARGO_PKG_VERSION")),
+                        LineStyle::Bold,
+                        None,
+                    ));
+                    lines.push(RenderedLine::plain(
+                        format!("{vt} {model} {dot} {provider}"),
+                        LineStyle::Dim,
+                        None,
+                    ));
+                    lines.push(RenderedLine::plain(
+                        format!("{bl} /help {dot} /model {dot} /cost {dot} /quit"),
+                        LineStyle::Dim,
+                        None,
+                    ));
                 }
                 FeedEntry::User { text, expanded } => {
-                    lines.push(RenderedLine {
-                        text: String::new(),
-                        style: LineStyle::Normal,
-                        entry_idx: None,
-                    });
+                    lines.push(RenderedLine::plain(String::new(), LineStyle::Normal, None));
                     let clean = sanitize(text);
                     let raw_lines: Vec<&str> = clean.lines().collect();
                     let collapsible = raw_lines.len() > 3;
@@ -764,18 +1056,18 @@ impl FeedView {
                     for raw in show_lines {
                         for wrapped in wrap_text(raw, width.saturating_sub(8).max(10)) {
                             if first {
-                                lines.push(RenderedLine {
-                                    text: wrapped,
-                                    style: LineStyle::UserHeader,
-                                    entry_idx: collapsible.then_some(idx),
-                                });
+                                lines.push(RenderedLine::plain(
+                                    wrapped,
+                                    LineStyle::UserHeader,
+                                    collapsible.then_some(idx),
+                                ));
                                 first = false;
                             } else {
-                                lines.push(RenderedLine {
-                                    text: wrapped,
-                                    style: LineStyle::UserBody,
-                                    entry_idx: collapsible.then_some(idx),
-                                });
+                                lines.push(RenderedLine::plain(
+                                    wrapped,
+                                    LineStyle::UserBody,
+                                    collapsible.then_some(idx),
+                                ));
                             }
                         }
                     }
@@ -785,19 +1077,11 @@ impl FeedView {
                         } else {
                             format!("[+{} lines {dot} Ctrl-O to expand]", raw_lines.len() - 2)
                         };
-                        lines.push(RenderedLine {
-                            text: hint,
-                            style: LineStyle::UserBody,
-                            entry_idx: Some(idx),
-                        });
+                        lines.push(RenderedLine::plain(hint, LineStyle::UserBody, Some(idx)));
                     }
                 }
                 FeedEntry::Assistant { text } => {
-                    lines.push(RenderedLine {
-                        text: String::new(),
-                        style: LineStyle::Normal,
-                        entry_idx: None,
-                    });
+                    lines.push(RenderedLine::plain(String::new(), LineStyle::Normal, None));
                     let clean = sanitize(text);
                     let mut first = true;
                     let mut in_code = false;
@@ -808,59 +1092,137 @@ impl FeedView {
                             let lang = trimmed.trim_start_matches('`').trim();
                             let marker = if in_code {
                                 if lang.is_empty() {
-                                    format!("  {tl}─")
+                                    format!("{tl}─")
                                 } else {
-                                    format!("  {tl} {lang}")
+                                    format!("{tl} {lang}")
                                 }
                             } else {
-                                format!("  {bl}─")
+                                format!("{bl}─")
                             };
-                            lines.push(RenderedLine {
-                                text: marker,
-                                style: LineStyle::Dim,
-                                entry_idx: None,
-                            });
+                            if first {
+                                first = false;
+                                lines.push(RenderedLine::from_spans(
+                                    vec![StyledSpan::new(marker, SpanStyle::Dim)],
+                                    LineStyle::AssistantHeader,
+                                    None,
+                                ));
+                            } else {
+                                lines.push(RenderedLine::plain(
+                                    format!("  {marker}"),
+                                    LineStyle::Dim,
+                                    None,
+                                ));
+                            }
                             continue;
                         }
                         if in_code {
                             for wrapped in wrap_text(raw, width.saturating_sub(4).max(10)) {
-                                lines.push(RenderedLine {
-                                    text: format!("  {vt}{wrapped}"),
-                                    style: LineStyle::ToolCollapsed,
-                                    entry_idx: None,
-                                });
+                                lines.push(RenderedLine::plain(
+                                    format!("  {vt}{wrapped}"),
+                                    LineStyle::ToolCollapsed,
+                                    None,
+                                ));
                             }
                             continue;
                         }
-                        let (formatted, is_bold) = if let Some(rest) = trimmed
-                            .strip_prefix("**")
-                            .and_then(|s| s.strip_suffix("**"))
+                        let indent_len = raw.len() - trimmed.len();
+                        let indent = &raw[..indent_len];
+
+                        if let Some(heading) = parse_heading(trimmed) {
+                            let spans = parse_inline_md(heading, SpanStyle::Bold);
+                            for wrapped in wrap_spans(&spans, width.saturating_sub(2).max(10)) {
+                                if first {
+                                    first = false;
+                                    lines.push(RenderedLine::from_spans(
+                                        wrapped,
+                                        LineStyle::AssistantHeader,
+                                        None,
+                                    ));
+                                } else {
+                                    let mut indented =
+                                        vec![StyledSpan::new("  ", SpanStyle::Default)];
+                                    extend_merged_spans(&mut indented, wrapped);
+                                    lines.push(RenderedLine::from_spans(
+                                        indented,
+                                        LineStyle::Bold,
+                                        None,
+                                    ));
+                                }
+                            }
+                        } else if let Some(quote_body) = trimmed
+                            .strip_prefix("> ")
+                            .or_else(|| (trimmed == ">").then_some(""))
                         {
-                            (rest.to_string(), true)
-                        } else if let Some(rest) = trimmed.strip_prefix("- ") {
-                            (format!("{bullet} {}", strip_inline_md(rest)), false)
+                            let spans = parse_inline_md(quote_body, SpanStyle::Dim);
+                            for wrapped in wrap_spans(&spans, width.saturating_sub(4).max(10)) {
+                                if first {
+                                    first = false;
+                                    let mut row_spans = vec![StyledSpan::new(vt, SpanStyle::Dim)];
+                                    extend_merged_spans(&mut row_spans, wrapped);
+                                    lines.push(RenderedLine::from_spans(
+                                        row_spans,
+                                        LineStyle::AssistantHeader,
+                                        None,
+                                    ));
+                                } else {
+                                    let mut row_spans =
+                                        vec![StyledSpan::new(format!("  {vt}"), SpanStyle::Dim)];
+                                    extend_merged_spans(&mut row_spans, wrapped);
+                                    lines.push(RenderedLine::from_spans(
+                                        row_spans,
+                                        LineStyle::Dim,
+                                        None,
+                                    ));
+                                }
+                            }
                         } else {
-                            (strip_inline_md(raw), false)
-                        };
-                        for wrapped in wrap_text(&formatted, width.saturating_sub(2).max(10)) {
-                            let style = if first {
-                                first = false;
-                                LineStyle::AssistantHeader
-                            } else if is_bold {
-                                LineStyle::Bold
+                            let line_spans = if let Some(rest) = trimmed
+                                .strip_prefix("- ")
+                                .or_else(|| trimmed.strip_prefix("* "))
+                            {
+                                let mut s = vec![StyledSpan::new(
+                                    format!("{indent}{bullet} "),
+                                    SpanStyle::Default,
+                                )];
+                                extend_merged_spans(
+                                    &mut s,
+                                    parse_inline_md(rest, SpanStyle::Default),
+                                );
+                                s
+                            } else if let Some((num_prefix, rest)) = split_numbered_list(trimmed) {
+                                let mut s = vec![StyledSpan::new(
+                                    format!("{indent}{num_prefix}"),
+                                    SpanStyle::Default,
+                                )];
+                                extend_merged_spans(
+                                    &mut s,
+                                    parse_inline_md(rest, SpanStyle::Default),
+                                );
+                                s
                             } else {
-                                LineStyle::Normal
+                                parse_inline_md(raw, SpanStyle::Default)
                             };
-                            let text = if style == LineStyle::AssistantHeader {
-                                wrapped
-                            } else {
-                                format!("  {wrapped}")
-                            };
-                            lines.push(RenderedLine {
-                                text,
-                                style,
-                                entry_idx: None,
-                            });
+
+                            for wrapped in wrap_spans(&line_spans, width.saturating_sub(2).max(10))
+                            {
+                                if first {
+                                    first = false;
+                                    lines.push(RenderedLine::from_spans(
+                                        wrapped,
+                                        LineStyle::AssistantHeader,
+                                        None,
+                                    ));
+                                } else {
+                                    let mut indented =
+                                        vec![StyledSpan::new("  ", SpanStyle::Default)];
+                                    extend_merged_spans(&mut indented, wrapped);
+                                    lines.push(RenderedLine::from_spans(
+                                        indented,
+                                        LineStyle::Normal,
+                                        None,
+                                    ));
+                                }
+                            }
                         }
                     }
                 }
@@ -906,49 +1268,85 @@ impl FeedView {
                     } else {
                         LineStyle::ToolCollapsed
                     };
-                    lines.push(RenderedLine {
-                        text: header,
-                        style: header_style,
-                        entry_idx: Some(idx),
-                    });
+                    lines.push(RenderedLine::plain(header, header_style, Some(idx)));
                     if *expanded {
                         if !args_detail.is_empty() {
                             for wrapped in
                                 wrap_text(&sanitize(args_detail), width.saturating_sub(2).max(10))
                             {
-                                lines.push(RenderedLine {
-                                    text: format!("{vt}{wrapped}"),
-                                    style: LineStyle::Dim,
-                                    entry_idx: Some(idx),
-                                });
+                                lines.push(RenderedLine::plain(
+                                    format!("{vt}{wrapped}"),
+                                    LineStyle::Dim,
+                                    Some(idx),
+                                ));
                             }
                         }
                         let cap = 40usize;
+                        let body_width = width.saturating_sub(2).max(10);
                         for raw in res_lines.iter().take(cap) {
-                            for wrapped in wrap_text(raw, width.saturating_sub(2).max(10)) {
-                                lines.push(RenderedLine {
-                                    text: format!("{vt}{wrapped}"),
-                                    style: if *is_error {
+                            if !*is_error && name == "edit" {
+                                let diff_style = if raw.starts_with('-') {
+                                    Some(SpanStyle::Red)
+                                } else if raw.starts_with('+') {
+                                    Some(SpanStyle::Green)
+                                } else {
+                                    None
+                                };
+                                if let Some(ds) = diff_style {
+                                    for wrapped in wrap_text(raw, body_width) {
+                                        lines.push(RenderedLine::from_spans(
+                                            vec![
+                                                StyledSpan::new(vt, SpanStyle::Dim),
+                                                StyledSpan::new(wrapped, ds),
+                                            ],
+                                            LineStyle::Normal,
+                                            Some(idx),
+                                        ));
+                                    }
+                                    continue;
+                                }
+                            } else if !*is_error && name == "read" {
+                                if let Some((num_prefix, body)) = split_read_line_prefix(raw) {
+                                    let row_spans = vec![
+                                        StyledSpan::new(num_prefix, SpanStyle::Dim),
+                                        StyledSpan::new(body, SpanStyle::Default),
+                                    ];
+                                    for wrapped in wrap_spans(&row_spans, body_width) {
+                                        let mut full = vec![StyledSpan::new(vt, SpanStyle::Dim)];
+                                        extend_merged_spans(&mut full, wrapped);
+                                        lines.push(RenderedLine::from_spans(
+                                            full,
+                                            LineStyle::Normal,
+                                            Some(idx),
+                                        ));
+                                    }
+                                    continue;
+                                }
+                            }
+                            for wrapped in wrap_text(raw, body_width) {
+                                lines.push(RenderedLine::plain(
+                                    format!("{vt}{wrapped}"),
+                                    if *is_error {
                                         LineStyle::Error
                                     } else {
                                         LineStyle::Normal
                                     },
-                                    entry_idx: Some(idx),
-                                });
+                                    Some(idx),
+                                ));
                             }
                         }
                         if res_lines.len() > cap {
-                            lines.push(RenderedLine {
-                                text: format!("{vt}... (+{} more lines)", res_lines.len() - cap),
-                                style: LineStyle::Dim,
-                                entry_idx: Some(idx),
-                            });
+                            lines.push(RenderedLine::plain(
+                                format!("{vt}... (+{} more lines)", res_lines.len() - cap),
+                                LineStyle::Dim,
+                                Some(idx),
+                            ));
                         }
-                        lines.push(RenderedLine {
-                            text: format!("{bl} [Ctrl-O to collapse]"),
-                            style: LineStyle::Dim,
-                            entry_idx: Some(idx),
-                        });
+                        lines.push(RenderedLine::plain(
+                            format!("{bl} [Ctrl-O to collapse]"),
+                            LineStyle::Dim,
+                            Some(idx),
+                        ));
                     }
                 }
                 FeedEntry::TurnMeta {
@@ -964,24 +1362,20 @@ impl FeedView {
                     if let Some(s) = session_cost {
                         meta.push_str(&format!(" (session: {})", format_usd(*s)));
                     }
-                    lines.push(RenderedLine {
-                        text: meta,
-                        style: LineStyle::Dim,
-                        entry_idx: None,
-                    });
+                    lines.push(RenderedLine::plain(meta, LineStyle::Dim, None));
                 }
                 FeedEntry::Info { text, is_error } => {
                     let clean = sanitize(text);
                     for wrapped in wrap_text(&clean, width.max(10)) {
-                        lines.push(RenderedLine {
-                            text: wrapped,
-                            style: if *is_error {
+                        lines.push(RenderedLine::plain(
+                            wrapped,
+                            if *is_error {
                                 LineStyle::Error
                             } else {
                                 LineStyle::Dim
                             },
-                            entry_idx: None,
-                        });
+                            None,
+                        ));
                     }
                 }
             }
@@ -1025,23 +1419,35 @@ impl FeedView {
             }
             match line.style {
                 LineStyle::Normal => {
-                    queue!(out, Print(&line.text))?;
+                    if line.spans.is_empty() {
+                        queue!(out, Print(&line.text))?;
+                    } else {
+                        queue_spans(&mut out, &line.spans)?;
+                    }
                 }
                 LineStyle::Dim => {
-                    queue!(
-                        out,
-                        SetForegroundColor(Color::DarkGrey),
-                        Print(&line.text),
-                        ResetColor
-                    )?;
+                    if line.spans.is_empty() {
+                        queue!(
+                            out,
+                            SetForegroundColor(Color::DarkGrey),
+                            Print(&line.text),
+                            ResetColor
+                        )?;
+                    } else {
+                        queue_spans(&mut out, &line.spans)?;
+                    }
                 }
                 LineStyle::Bold => {
-                    queue!(
-                        out,
-                        SetAttribute(Attribute::Bold),
-                        Print(&line.text),
-                        SetAttribute(Attribute::Reset)
-                    )?;
+                    if line.spans.is_empty() {
+                        queue!(
+                            out,
+                            SetAttribute(Attribute::Bold),
+                            Print(&line.text),
+                            SetAttribute(Attribute::Reset)
+                        )?;
+                    } else {
+                        queue_spans(&mut out, &line.spans)?;
+                    }
                 }
                 LineStyle::ToolCollapsed => {
                     queue!(
@@ -1087,15 +1493,70 @@ impl FeedView {
                         out,
                         SetForegroundColor(Color::Green),
                         Print(format!("{mark} ")),
-                        ResetColor,
-                        Print(&line.text)
+                        ResetColor
                     )?;
+                    if line.spans.is_empty() {
+                        queue!(out, Print(&line.text))?;
+                    } else {
+                        queue_spans(&mut out, &line.spans)?;
+                    }
                 }
             }
         }
         out.flush()?;
         Ok(total)
     }
+}
+
+fn queue_spans(out: &mut io::StdoutLock<'_>, spans: &[StyledSpan]) -> io::Result<()> {
+    for span in spans {
+        match span.style {
+            SpanStyle::Default => {
+                queue!(out, Print(&span.text))?;
+            }
+            SpanStyle::Bold => {
+                queue!(
+                    out,
+                    SetAttribute(Attribute::Bold),
+                    Print(&span.text),
+                    SetAttribute(Attribute::Reset)
+                )?;
+            }
+            SpanStyle::Code => {
+                queue!(
+                    out,
+                    SetForegroundColor(Color::Cyan),
+                    Print(&span.text),
+                    ResetColor
+                )?;
+            }
+            SpanStyle::Dim => {
+                queue!(
+                    out,
+                    SetForegroundColor(Color::DarkGrey),
+                    Print(&span.text),
+                    ResetColor
+                )?;
+            }
+            SpanStyle::Red => {
+                queue!(
+                    out,
+                    SetForegroundColor(Color::Red),
+                    Print(&span.text),
+                    ResetColor
+                )?;
+            }
+            SpanStyle::Green => {
+                queue!(
+                    out,
+                    SetForegroundColor(Color::Green),
+                    Print(&span.text),
+                    ResetColor
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Pinned bottom prompt region with an interactive scrollable/clickable `FeedView`
@@ -1172,12 +1633,19 @@ impl PromptDock {
     fn render(&mut self, input: &str, cursor: usize) {
         let (width, height) = terminal::size().unwrap_or((80, 24));
         let viewport = height.saturating_sub(4).max(1);
+        {
+            let mut out = io::stdout().lock();
+            let _ = queue!(out, Print("\x1b[?2026h"));
+        }
         let _ = self.feed.render_into(width, viewport);
         self.draw_box(input, cursor, width, height);
+        let mut out = io::stdout().lock();
+        let _ = queue!(out, Print("\x1b[?2026l"));
+        let _ = out.flush();
     }
 
     fn draw_box(&self, input: &str, cursor: usize, width: u16, height: u16) {
-        let box_width = usize::from(width).saturating_sub(1).max(20);
+        let box_width = usize::from(width).saturating_sub(1).max(1);
         let inner_width = box_width.saturating_sub(4).max(1);
         let utf8 = is_utf8_locale();
         let (tl, tr, bl, br, hz, vt, glyph) = if utf8 {
@@ -1308,8 +1776,20 @@ impl PromptDock {
                             KeyCode::Char('a') => cursor = 0,
                             KeyCode::Char('e') => cursor = chars.len(),
                             KeyCode::Char('u') => {
-                                chars.clear();
+                                chars.drain(..cursor);
                                 cursor = 0;
+                            }
+                            KeyCode::Char('k') => {
+                                chars.truncate(cursor);
+                            }
+                            KeyCode::Char('w') => {
+                                delete_word_backward(&mut chars, &mut cursor);
+                            }
+                            KeyCode::Left => {
+                                cursor = word_left(&chars, cursor);
+                            }
+                            KeyCode::Right => {
+                                cursor = word_right(&chars, cursor);
                             }
                             KeyCode::Char('o') => {
                                 self.feed.toggle_last_tool();
@@ -1356,6 +1836,23 @@ impl PromptDock {
                             _ => {}
                         }
                         continue;
+                    }
+                    if key.modifiers.contains(KeyModifiers::ALT) {
+                        match key.code {
+                            KeyCode::Char('b') | KeyCode::Left => {
+                                cursor = word_left(&chars, cursor);
+                                continue;
+                            }
+                            KeyCode::Char('f') | KeyCode::Right => {
+                                cursor = word_right(&chars, cursor);
+                                continue;
+                            }
+                            KeyCode::Backspace => {
+                                delete_word_backward(&mut chars, &mut cursor);
+                                continue;
+                            }
+                            _ => {}
+                        }
                     }
                     if key
                         .modifiers
@@ -1428,6 +1925,13 @@ impl PromptDock {
                                 chars.remove(cursor);
                             }
                         }
+                        KeyCode::Tab => {
+                            let current: String = chars.iter().collect();
+                            if let Some(completed) = complete_slash_command(&current) {
+                                chars = completed.chars().collect();
+                                cursor = chars.len();
+                            }
+                        }
                         KeyCode::Delete => {
                             if cursor < chars.len() {
                                 chars.remove(cursor);
@@ -1492,6 +1996,74 @@ impl Drop for PromptDock {
             let _ = terminal::disable_raw_mode();
         }
     }
+}
+
+const SLASH_COMMANDS: &[&str] = &[
+    "/help",
+    "/provider",
+    "/setup",
+    "/test",
+    "/model",
+    "/cost",
+    "/config",
+    "/voice",
+    "/clear",
+    "/quit",
+    "/exit",
+];
+
+fn word_left(chars: &[char], cursor: usize) -> usize {
+    let mut i = cursor.min(chars.len());
+    while i > 0 && chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    while i > 0 && !chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    i
+}
+
+fn word_right(chars: &[char], cursor: usize) -> usize {
+    let mut i = cursor.min(chars.len());
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    while i < chars.len() && !chars[i].is_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn delete_word_backward(chars: &mut Vec<char>, cursor: &mut usize) {
+    let start = word_left(chars, *cursor);
+    if start < *cursor {
+        chars.drain(start..*cursor);
+        *cursor = start;
+    }
+}
+
+fn complete_slash_command(input: &str) -> Option<String> {
+    if !input.starts_with('/') || input.contains(char::is_whitespace) {
+        return None;
+    }
+    let matches: Vec<&str> = SLASH_COMMANDS
+        .iter()
+        .copied()
+        .filter(|cmd| cmd.starts_with(input))
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    if matches.len() == 1 {
+        return Some(matches[0].to_string());
+    }
+    let mut prefix = matches[0].to_string();
+    for m in &matches[1..] {
+        while !m.starts_with(&prefix) {
+            prefix.pop();
+        }
+    }
+    (prefix.len() > input.len()).then_some(prefix)
 }
 
 pub fn prompt() {
@@ -1645,7 +2217,7 @@ pub fn select(prompt: &str, items: &[String], initial: usize) -> Option<usize> {
 
     loop {
         let (_, height) = terminal::size().unwrap_or((80, 24));
-        let viewport = usize::from(height).saturating_sub(3).max(1);
+        let viewport = usize::from(height).saturating_sub(4).max(1);
         state.resize(viewport);
         render_select(&mut stdout, prompt, items, &state).ok()?;
 
@@ -1714,18 +2286,65 @@ pub fn select_model(prompt: &str, models: &[ModelInfo], initial: usize) -> Optio
 
         match event::read().ok()? {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
-                if key.modifiers.contains(KeyModifiers::CONTROL)
-                    && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'))
-                {
-                    return None;
-                }
-                if key.modifiers.contains(KeyModifiers::CONTROL)
-                    && matches!(key.code, KeyCode::Char('s'))
-                {
-                    sort_by_price = !sort_by_price;
-                    visible =
-                        filter_and_sort_model_indices(models, &query, tier_filter, sort_by_price);
-                    state = PickerState::new(visible.len().max(1), 0, viewport);
+                let refresh_visible = |visible: &mut Vec<usize>,
+                                       state: &mut PickerState,
+                                       query: &str,
+                                       tier_filter: Option<CostTier>,
+                                       sort_by_price: bool| {
+                    let prev_model = visible.get(state.selected).copied();
+                    *visible =
+                        filter_and_sort_model_indices(models, query, tier_filter, sort_by_price);
+                    let next_pos = prev_model
+                        .and_then(|idx| visible.iter().position(|&v| v == idx))
+                        .unwrap_or(0);
+                    *state = PickerState::new(visible.len().max(1), next_pos, viewport);
+                };
+
+                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                    match key.code {
+                        KeyCode::Char('c') | KeyCode::Char('d') => return None,
+                        KeyCode::Char('s') => {
+                            sort_by_price = !sort_by_price;
+                            refresh_visible(
+                                &mut visible,
+                                &mut state,
+                                &query,
+                                tier_filter,
+                                sort_by_price,
+                            );
+                        }
+                        KeyCode::Char('n') => state.down(),
+                        KeyCode::Char('p') => state.up(),
+                        KeyCode::Char('u') => {
+                            if !query.is_empty() {
+                                query.clear();
+                                refresh_visible(
+                                    &mut visible,
+                                    &mut state,
+                                    &query,
+                                    tier_filter,
+                                    sort_by_price,
+                                );
+                            }
+                        }
+                        KeyCode::Char('w') => {
+                            let mut q_chars: Vec<char> = query.chars().collect();
+                            let mut q_cursor = q_chars.len();
+                            delete_word_backward(&mut q_chars, &mut q_cursor);
+                            let new_query: String = q_chars.into_iter().collect();
+                            if new_query != query {
+                                query = new_query;
+                                refresh_visible(
+                                    &mut visible,
+                                    &mut state,
+                                    &query,
+                                    tier_filter,
+                                    sort_by_price,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
                     continue;
                 }
                 match key.code {
@@ -1737,44 +2356,44 @@ pub fn select_model(prompt: &str, models: &[ModelInfo], initial: usize) -> Optio
                     KeyCode::End => state.end(),
                     KeyCode::Tab | KeyCode::Right if has_pricing => {
                         tier_filter = next_tier_filter(tier_filter);
-                        visible = filter_and_sort_model_indices(
-                            models,
+                        refresh_visible(
+                            &mut visible,
+                            &mut state,
                             &query,
                             tier_filter,
                             sort_by_price,
                         );
-                        state = PickerState::new(visible.len().max(1), 0, viewport);
                     }
                     KeyCode::BackTab | KeyCode::Left if has_pricing => {
                         tier_filter = prev_tier_filter(tier_filter);
-                        visible = filter_and_sort_model_indices(
-                            models,
+                        refresh_visible(
+                            &mut visible,
+                            &mut state,
                             &query,
                             tier_filter,
                             sort_by_price,
                         );
-                        state = PickerState::new(visible.len().max(1), 0, viewport);
                     }
                     KeyCode::Backspace => {
                         if query.pop().is_some() {
-                            visible = filter_and_sort_model_indices(
-                                models,
+                            refresh_visible(
+                                &mut visible,
+                                &mut state,
                                 &query,
                                 tier_filter,
                                 sort_by_price,
                             );
-                            state = PickerState::new(visible.len().max(1), 0, viewport);
                         }
                     }
                     KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                         query.push(ch);
-                        visible = filter_and_sort_model_indices(
-                            models,
+                        refresh_visible(
+                            &mut visible,
+                            &mut state,
                             &query,
                             tier_filter,
                             sort_by_price,
                         );
-                        state = PickerState::new(visible.len().max(1), 0, viewport);
                     }
                     KeyCode::Enter => {
                         if let Some(&model_idx) = visible.get(state.selected) {
@@ -1784,22 +2403,22 @@ pub fn select_model(prompt: &str, models: &[ModelInfo], initial: usize) -> Optio
                     KeyCode::Esc => {
                         if !query.is_empty() {
                             query.clear();
-                            visible = filter_and_sort_model_indices(
-                                models,
+                            refresh_visible(
+                                &mut visible,
+                                &mut state,
                                 &query,
                                 tier_filter,
                                 sort_by_price,
                             );
-                            state = PickerState::new(visible.len().max(1), 0, viewport);
                         } else if tier_filter.is_some() {
                             tier_filter = None;
-                            visible = filter_and_sort_model_indices(
-                                models,
+                            refresh_visible(
+                                &mut visible,
+                                &mut state,
                                 &query,
                                 tier_filter,
                                 sort_by_price,
                             );
-                            state = PickerState::new(visible.len().max(1), 0, viewport);
                         } else {
                             return None;
                         }
@@ -2096,7 +2715,12 @@ fn render_select(
         ("+-", "-+", "+-", "-+", "-", "|", "#", "> ")
     };
 
-    queue!(stdout, MoveTo(0, 0), Clear(ClearType::UntilNewLine))?;
+    queue!(
+        stdout,
+        Print("\x1b[?2026h"),
+        MoveTo(0, 0),
+        Clear(ClearType::UntilNewLine)
+    )?;
     let title = format!("{prompt} ({}/{})", state.selected + 1, items.len());
     queue!(
         stdout,
@@ -2165,7 +2789,8 @@ fn render_select(
         Clear(ClearType::UntilNewLine),
         SetForegroundColor(Color::DarkGrey),
         Print(box_border_line(bl, hint, hz, br, box_width)),
-        ResetColor
+        ResetColor,
+        Print("\x1b[?2026l")
     )?;
     stdout.flush()
 }
@@ -2185,7 +2810,7 @@ fn render_model_select(
     let (width, height) = terminal::size().unwrap_or((80, 24));
     let width = usize::from(width).max(1);
     let height = usize::from(height).max(1);
-    let box_width = width.saturating_sub(1).max(20);
+    let box_width = width.saturating_sub(1).max(1);
     let inner_width = box_width.saturating_sub(4).max(1);
     let header_rows = if has_pricing { 4 } else { 3 };
     let viewport = height.saturating_sub(header_rows + 1).max(1);
@@ -2197,7 +2822,12 @@ fn render_model_select(
     };
 
     // Row 0: top container border with title + sort badge
-    queue!(stdout, MoveTo(0, 0), Clear(ClearType::UntilNewLine))?;
+    queue!(
+        stdout,
+        Print("\x1b[?2026h"),
+        MoveTo(0, 0),
+        Clear(ClearType::UntilNewLine)
+    )?;
     let mut title = format!("{prompt} ({}/{})", visible.len(), models.len());
     if sort_by_price {
         title.push_str(" [cheapest]");
@@ -2372,7 +3002,8 @@ fn render_model_select(
         Clear(ClearType::UntilNewLine),
         SetForegroundColor(Color::DarkGrey),
         Print(box_border_line(bl, &hint, hz, br, box_width)),
-        ResetColor
+        ResetColor,
+        Print("\x1b[?2026l")
     )?;
     stdout.flush()
 }
@@ -2640,5 +3271,145 @@ mod tests {
         assert!(lines.iter().any(|l| l.style == LineStyle::UserHeader));
         assert!(lines.iter().any(|l| l.style == LineStyle::UserBody));
         assert!(lines.iter().any(|l| l.style == LineStyle::AssistantHeader));
+    }
+
+    #[test]
+    fn wrap_text_breaks_on_whitespace_and_splits_long_words() {
+        assert_eq!(wrap_text("hello world foo", 11), vec!["hello world", "foo"]);
+        assert_eq!(wrap_text("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
+        assert_eq!(wrap_text("a bcdefghij", 4), vec!["a", "bcde", "fghi", "j"]);
+        assert_eq!(wrap_text("", 10), vec![""]);
+    }
+
+    #[test]
+    fn assistant_header_emitted_on_code_fence_first_line() {
+        let mut view = FeedView::new();
+        view.push(FeedEntry::Assistant {
+            text: "```rust\nlet x = 1;\n```".to_string(),
+        });
+        let lines = view.build_lines(80, true);
+        // lines[0] is the blank separator line; lines[1] must be the AssistantHeader
+        assert_eq!(lines[1].style, LineStyle::AssistantHeader);
+        assert!(lines[1].text.contains("rust"));
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.style == LineStyle::AssistantHeader)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn assistant_renders_inline_markdown_headings_quotes_and_lists() {
+        let mut view = FeedView::new();
+        view.push(FeedEntry::Assistant {
+            text: "Intro with **bold** and `code`.\n## Heading\n> quoted text\n  * nested item\n1. first step".to_string(),
+        });
+        let lines = view.build_lines(80, true);
+
+        let intro = lines
+            .iter()
+            .find(|l| l.style == LineStyle::AssistantHeader)
+            .expect("assistant header");
+        assert_eq!(intro.text, "Intro with bold and code.");
+        assert!(intro
+            .spans
+            .iter()
+            .any(|s| s.style == SpanStyle::Bold && s.text == "bold"));
+        assert!(intro
+            .spans
+            .iter()
+            .any(|s| s.style == SpanStyle::Code && s.text == "code"));
+
+        let heading = lines
+            .iter()
+            .find(|l| l.text.contains("Heading"))
+            .expect("heading line");
+        assert_eq!(heading.style, LineStyle::Bold);
+
+        let quote = lines
+            .iter()
+            .find(|l| l.text.contains("quoted text"))
+            .expect("quote line");
+        assert_eq!(quote.style, LineStyle::Dim);
+        assert!(quote.text.contains("│ quoted text"));
+
+        assert!(lines.iter().any(|l| l.text == "    • nested item"));
+        assert!(lines.iter().any(|l| l.text == "  1. first step"));
+    }
+
+    #[test]
+    fn expanded_tool_colors_edit_diffs_and_dims_read_line_numbers() {
+        let mut view = FeedView::new();
+        view.push(FeedEntry::Tool {
+            name: "edit".to_string(),
+            preview: "src/ui.rs".to_string(),
+            args_detail: String::new(),
+            result: "-old line\n+new line".to_string(),
+            elapsed: Duration::from_millis(2),
+            is_error: false,
+            expanded: true,
+        });
+        view.push(FeedEntry::Tool {
+            name: "read".to_string(),
+            preview: "src/ui.rs".to_string(),
+            args_detail: String::new(),
+            result: " 1| fn main() {}\n 2| let x = 1;".to_string(),
+            elapsed: Duration::from_millis(2),
+            is_error: false,
+            expanded: true,
+        });
+        let lines = view.build_lines(80, true);
+
+        let removed = lines
+            .iter()
+            .find(|l| l.text.contains("-old line"))
+            .expect("removed line");
+        assert!(removed
+            .spans
+            .iter()
+            .any(|s| s.style == SpanStyle::Red && s.text == "-old line"));
+
+        let added = lines
+            .iter()
+            .find(|l| l.text.contains("+new line"))
+            .expect("added line");
+        assert!(added
+            .spans
+            .iter()
+            .any(|s| s.style == SpanStyle::Green && s.text == "+new line"));
+
+        let read_line = lines
+            .iter()
+            .find(|l| l.text.contains("fn main() {}"))
+            .expect("read line");
+        assert!(read_line
+            .spans
+            .iter()
+            .any(|s| s.style == SpanStyle::Dim && s.text.contains("1| ")));
+        assert!(read_line
+            .spans
+            .iter()
+            .any(|s| s.style == SpanStyle::Default && s.text == "fn main() {}"));
+    }
+
+    #[test]
+    fn readline_word_motion_and_slash_completion() {
+        let mut chars: Vec<char> = "hello world foo".chars().collect();
+        let mut cursor = chars.len();
+        assert_eq!(word_left(&chars, cursor), 12);
+        assert_eq!(word_left(&chars, 12), 6);
+        assert_eq!(word_right(&chars, 0), 5);
+        assert_eq!(word_right(&chars, 5), 11);
+
+        delete_word_backward(&mut chars, &mut cursor);
+        assert_eq!(chars.iter().collect::<String>(), "hello world ");
+        assert_eq!(cursor, 12);
+
+        assert_eq!(complete_slash_command("/m").as_deref(), Some("/model"));
+        assert_eq!(complete_slash_command("/pr").as_deref(), Some("/provider"));
+        assert_eq!(complete_slash_command("/unknown"), None);
+        assert_eq!(complete_slash_command("hello"), None);
     }
 }
