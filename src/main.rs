@@ -66,11 +66,13 @@ fn main() {
         return;
     }
 
+    let mut chosen_provider = args.provider.clone();
+    let mut run_prompt = args.prompt.clone();
+
     if args.setup {
-        let target_provider = args
-            .provider
+        let target_provider = chosen_provider
             .clone()
-            .or_else(|| (!args.prompt.is_empty()).then(|| args.prompt.join("-")));
+            .or_else(|| (!run_prompt.is_empty()).then(|| run_prompt.join("-")));
         let non_interactive =
             !io::stdin().is_terminal() || args.api_key.is_some() || args.model.is_some();
         if let Some(provider) = target_provider.as_deref().filter(|_| non_interactive) {
@@ -103,7 +105,18 @@ fn main() {
             std::process::exit(1);
         }
         match setup::setup_wizard(&mut config, &path, target_provider.as_deref()) {
-            Ok(true) => return,
+            Ok(true) => {
+                if !args.test {
+                    let start_now = setup::ask("Start chatting now? (Y/n)", Some("y"));
+                    if matches!(start_now.as_deref(), Some("n") | Some("N") | Some("no")) {
+                        return;
+                    }
+                    chosen_provider = config.active.clone();
+                    run_prompt.clear();
+                } else {
+                    return;
+                }
+            }
             Ok(false) => std::process::exit(1),
             Err(err) => {
                 ui::error(&err);
@@ -112,7 +125,9 @@ fn main() {
         }
     }
 
-    let mut name = config::pick_provider(&config, args.provider.as_deref());
+    let first_run =
+        config.active.is_none() && config.providers.is_empty() && chosen_provider.is_none();
+    let mut name = config::pick_provider(&config, chosen_provider.as_deref());
     let overrides = Overrides {
         model: args.model.clone(),
         base_url: args.base_url.clone(),
@@ -132,9 +147,21 @@ fn main() {
     };
 
     if settings.auth != Auth::None && settings.api_key.is_empty() {
-        ui::warn(&format!("No API key for '{}'.", settings.name));
-        if io::stdin().is_terminal() && !args.test && args.prompt.is_empty() {
-            match setup::setup_wizard(&mut config, &path, Some(&settings.name)) {
+        if io::stdin().is_terminal() && !args.test && run_prompt.is_empty() {
+            let preferred = if first_run {
+                println!(
+                    "\n{}Welcome to smolkoda!{} {}Let's configure your first provider.{}",
+                    ui::bold(),
+                    ui::reset(),
+                    ui::dim(),
+                    ui::reset()
+                );
+                None
+            } else {
+                ui::warn(&format!("No API key for '{}'.", settings.name));
+                Some(settings.name.as_str())
+            };
+            match setup::setup_wizard(&mut config, &path, preferred) {
                 Ok(true) => {}
                 Ok(false) => std::process::exit(1),
                 Err(err) => {
@@ -170,8 +197,8 @@ fn main() {
     }
 
     let mut looper = Looper::new(router);
-    if !args.prompt.is_empty() {
-        let prompt = args.prompt.join(" ");
+    if !run_prompt.is_empty() {
+        let prompt = run_prompt.join(" ");
         if prompt.trim().is_empty() {
             ui::error("prompt cannot be empty");
             std::process::exit(2);
@@ -291,6 +318,88 @@ fn repl(looper: &mut Looper, config: &mut Config, path: &Path) {
                 });
             } else {
                 print_help();
+            }
+            continue;
+        }
+        if line == "/test" {
+            match probe_connection(&looper.router) {
+                Ok(msg) => {
+                    if dock.is_active() {
+                        dock.push(ui::FeedEntry::Info {
+                            text: msg,
+                            is_error: false,
+                        });
+                    } else {
+                        println!("{}{}{}", ui::green(), msg, ui::reset());
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("connection failed: {err}");
+                    if dock.is_active() {
+                        dock.push(ui::FeedEntry::Info {
+                            text: msg,
+                            is_error: true,
+                        });
+                    } else {
+                        ui::error(&msg);
+                    }
+                }
+            }
+            continue;
+        }
+        if line == "/setup" || line.starts_with("/setup ") {
+            let arg = line.strip_prefix("/setup").unwrap_or("").trim();
+            let preferred = (!arg.is_empty()).then_some(arg);
+            dock.suspend();
+            let res = setup::setup_wizard(config, path, preferred);
+            match res {
+                Ok(true) => {
+                    let active = config
+                        .active
+                        .clone()
+                        .unwrap_or_else(|| looper.router.primary().name.clone());
+                    match config::build_settings(&active, config, &Overrides::default()) {
+                        Ok(settings) => {
+                            looper.router = build_router(&settings, config);
+                            dock.resume(&settings.model);
+                            let msg =
+                                format!("Active provider: {} ({})", settings.name, settings.model);
+                            if dock.is_active() {
+                                dock.push(ui::FeedEntry::Info {
+                                    text: msg,
+                                    is_error: false,
+                                });
+                            } else {
+                                println!("{}{}{}", ui::green(), msg, ui::reset());
+                            }
+                        }
+                        Err(err) => {
+                            dock.resume(&looper.router.primary().model);
+                            if dock.is_active() {
+                                dock.push(ui::FeedEntry::Info {
+                                    text: format!("error: {err}"),
+                                    is_error: true,
+                                });
+                            } else {
+                                ui::error(&err);
+                            }
+                        }
+                    }
+                }
+                Ok(false) => {
+                    dock.resume(&looper.router.primary().model);
+                }
+                Err(err) => {
+                    dock.resume(&looper.router.primary().model);
+                    if dock.is_active() {
+                        dock.push(ui::FeedEntry::Info {
+                            text: format!("error: {err}"),
+                            is_error: true,
+                        });
+                    } else {
+                        ui::error(&err);
+                    }
+                }
             }
             continue;
         }
@@ -764,6 +873,8 @@ fn print_cost(router: &Router) {
 fn print_help() {
     println!("{}Commands{}", ui::bold(), ui::reset());
     println!("  /provider [name]  open provider picker or switch");
+    println!("  /setup [name]     run provider setup wizard");
+    println!("  /test             test the active provider connection");
     println!("  /model [name]     choose a model or set its ID");
     println!("  /cost             show session token usage and cost");
     println!("  /config           show active route");
