@@ -97,6 +97,7 @@ pub fn load_config(path: &Path) -> Config {
         return Config::default();
     }
     match std::fs::read_to_string(path) {
+        Ok(text) if text.trim().is_empty() => Config::default(),
         Ok(text) => match serde_json::from_str::<Config>(&text) {
             Ok(config) => config,
             Err(err) => {
