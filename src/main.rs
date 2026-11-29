@@ -831,6 +831,8 @@ fn help_text() -> String {
     [
         "Commands",
         "  /provider [name]  open provider picker or switch",
+        "  /setup [name]     run provider setup wizard",
+        "  /test             test the active provider connection",
         "  /model [name]     choose a model or set its ID",
         "  /cost             show session token usage and cost",
         "  /config           show active route",
@@ -842,36 +844,7 @@ fn help_text() -> String {
 }
 
 fn print_cost(router: &Router) {
-    let route = router.primary();
-    let usage = router.usage();
-    println!("  provider: {}", route.name);
-    println!("  model:    {}", route.model);
-    println!(
-        "  tokens:   {} in / {} out",
-        usage.input_tokens, usage.output_tokens
-    );
-    if usage.has_reported_cost {
-        println!(
-            "  cost:     {}",
-            router::format_usd(usage.reported_cost_usd)
-        );
-        return;
-    }
-    if let Ok(models) = ui::busy(ui::AnimKind::Fetch, "fetching pricing", || {
-        router.available_models()
-    }) {
-        if let Some(pricing) = models
-            .into_iter()
-            .find(|model| model.id == route.model)
-            .and_then(|model| model.pricing)
-        {
-            println!("  rate:     {}", pricing.format_label());
-            let estimated = pricing.estimate_cost(usage.input_tokens, usage.output_tokens);
-            println!("  cost:     ~{}", router::format_usd(estimated));
-            return;
-        }
-    }
-    println!("  cost:     unavailable (provider did not report pricing)");
+    println!("{}", cost_text(router));
 }
 
 fn print_help() {
