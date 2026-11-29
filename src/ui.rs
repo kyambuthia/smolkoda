@@ -1126,15 +1126,19 @@ impl PromptDock {
             ("+-", "-+", "+-", "-+", "-", "|", ">")
         };
 
-        let top_label = if self.model.is_empty() {
+        let mut top_label = if self.model.is_empty() {
             "prompt".to_string()
         } else {
             format!("prompt · {}", self.model)
         };
+        if !self.feed.follow_tail {
+            let arrow = if utf8 { "↑" } else { "^" };
+            top_label.push_str(&format!(" · {arrow} scrolled"));
+        }
         let hint = if utf8 {
-            "Enter send · Ctrl-O toggle tool · ↑↓ hist · PgUp/Dn scroll · Ctrl-D quit"
+            "Enter send · Shift+↑↓/PgUpDn scroll · Ctrl-O toggle · Ctrl-D quit"
         } else {
-            "Enter send · Ctrl-O toggle tool · Up/Dn hist · PgUp/Dn scroll · Ctrl-D quit"
+            "Enter send · Shift+Up/Dn/PgUpDn scroll · Ctrl-O toggle · Ctrl-D quit"
         };
 
         let edit_width = inner_width.saturating_sub(2).max(1);
@@ -1250,9 +1254,73 @@ impl PromptDock {
                             KeyCode::Char('o') => {
                                 self.feed.toggle_last_tool();
                             }
+                            KeyCode::Char('b') => {
+                                let (_, height) = terminal::size().unwrap_or((80, 24));
+                                let vp = usize::from(height.saturating_sub(4).max(1));
+                                self.feed.scroll_up(vp);
+                            }
+                            KeyCode::Char('f') => {
+                                let (w, height) = terminal::size().unwrap_or((80, 24));
+                                let vp = usize::from(height.saturating_sub(4).max(1));
+                                let total = self
+                                    .feed
+                                    .build_lines(
+                                        usize::from(w).saturating_sub(1).max(10),
+                                        is_utf8_locale(),
+                                    )
+                                    .len();
+                                self.feed.scroll_down(vp, total, vp);
+                            }
+                            KeyCode::Up => {
+                                self.feed.scroll_up(3);
+                            }
+                            KeyCode::Down => {
+                                let (w, height) = terminal::size().unwrap_or((80, 24));
+                                let vp = usize::from(height.saturating_sub(4).max(1));
+                                let total = self
+                                    .feed
+                                    .build_lines(
+                                        usize::from(w).saturating_sub(1).max(10),
+                                        is_utf8_locale(),
+                                    )
+                                    .len();
+                                self.feed.scroll_down(3, total, vp);
+                            }
+                            KeyCode::Home => {
+                                self.feed.follow_tail = false;
+                                self.feed.scroll = 0;
+                            }
+                            KeyCode::End => {
+                                self.feed.follow_tail = true;
+                            }
                             _ => {}
                         }
                         continue;
+                    }
+                    if key
+                        .modifiers
+                        .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                    {
+                        match key.code {
+                            KeyCode::Up => {
+                                self.feed.scroll_up(3);
+                                continue;
+                            }
+                            KeyCode::Down => {
+                                let (w, height) = terminal::size().unwrap_or((80, 24));
+                                let vp = usize::from(height.saturating_sub(4).max(1));
+                                let total = self
+                                    .feed
+                                    .build_lines(
+                                        usize::from(w).saturating_sub(1).max(10),
+                                        is_utf8_locale(),
+                                    )
+                                    .len();
+                                self.feed.scroll_down(3, total, vp);
+                                continue;
+                            }
+                            _ => {}
+                        }
                     }
                     last_ctrl_c = false;
                     match key.code {
