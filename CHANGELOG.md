@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.3.1
+
+- Add `opencode-go` (`https://opencode.ai/zen/go/v1`) preset, `opencode-zen` / `opencode-go` aliases, and `public` free-tier fallback for OpenCode Zen.
+- Treat empty `config.json` files as default without warnings.
+- Offer connection testing inside `--setup` for all providers, add `/test` and `/setup` commands inside the REPL, and prompt to start chatting directly after `--setup`.
+- Cache `available_models` per active route in `Router` and show a loading spinner while `/cost` fetches pricing.
+
 ## 0.3.0
 
 - Streamline provider setup for `opencode`, `openrouter`, and all built-in presets:
