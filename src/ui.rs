@@ -528,6 +528,8 @@ enum LineStyle {
     ToolCollapsed,
     ToolError,
     UserHeader,
+    UserBody,
+    AssistantHeader,
     Error,
 }
 
@@ -760,7 +762,7 @@ impl FeedView {
                     };
                     let mut first = true;
                     for raw in show_lines {
-                        for wrapped in wrap_text(raw, width.saturating_sub(6).max(10)) {
+                        for wrapped in wrap_text(raw, width.saturating_sub(8).max(10)) {
                             if first {
                                 lines.push(RenderedLine {
                                     text: wrapped,
@@ -770,8 +772,8 @@ impl FeedView {
                                 first = false;
                             } else {
                                 lines.push(RenderedLine {
-                                    text: format!("      {wrapped}"),
-                                    style: LineStyle::Bold,
+                                    text: wrapped,
+                                    style: LineStyle::UserBody,
                                     entry_idx: collapsible.then_some(idx),
                                 });
                             }
@@ -779,16 +781,13 @@ impl FeedView {
                     }
                     if collapsible {
                         let hint = if *expanded {
-                            "      [Ctrl-O to collapse]".to_string()
+                            "[Ctrl-O to collapse]".to_string()
                         } else {
-                            format!(
-                                "      [+{} lines {dot} Ctrl-O to expand]",
-                                raw_lines.len() - 2
-                            )
+                            format!("[+{} lines {dot} Ctrl-O to expand]", raw_lines.len() - 2)
                         };
                         lines.push(RenderedLine {
                             text: hint,
-                            style: LineStyle::Dim,
+                            style: LineStyle::UserBody,
                             entry_idx: Some(idx),
                         });
                     }
@@ -800,26 +799,66 @@ impl FeedView {
                         entry_idx: None,
                     });
                     let clean = sanitize(text);
+                    let mut first = true;
+                    let mut in_code = false;
                     for raw in clean.lines() {
                         let trimmed = raw.trim_start();
+                        if trimmed.starts_with("```") {
+                            in_code = !in_code;
+                            let lang = trimmed.trim_start_matches('`').trim();
+                            let marker = if in_code {
+                                if lang.is_empty() {
+                                    format!("  {tl}─")
+                                } else {
+                                    format!("  {tl} {lang}")
+                                }
+                            } else {
+                                format!("  {bl}─")
+                            };
+                            lines.push(RenderedLine {
+                                text: marker,
+                                style: LineStyle::Dim,
+                                entry_idx: None,
+                            });
+                            continue;
+                        }
+                        if in_code {
+                            for wrapped in wrap_text(raw, width.saturating_sub(4).max(10)) {
+                                lines.push(RenderedLine {
+                                    text: format!("  {vt}{wrapped}"),
+                                    style: LineStyle::ToolCollapsed,
+                                    entry_idx: None,
+                                });
+                            }
+                            continue;
+                        }
                         let (formatted, is_bold) = if let Some(rest) = trimmed
                             .strip_prefix("**")
                             .and_then(|s| s.strip_suffix("**"))
                         {
                             (rest.to_string(), true)
                         } else if let Some(rest) = trimmed.strip_prefix("- ") {
-                            (format!("  {bullet} {}", strip_inline_md(rest)), false)
+                            (format!("{bullet} {}", strip_inline_md(rest)), false)
                         } else {
                             (strip_inline_md(raw), false)
                         };
-                        for wrapped in wrap_text(&formatted, width.max(10)) {
+                        for wrapped in wrap_text(&formatted, width.saturating_sub(2).max(10)) {
+                            let style = if first {
+                                first = false;
+                                LineStyle::AssistantHeader
+                            } else if is_bold {
+                                LineStyle::Bold
+                            } else {
+                                LineStyle::Normal
+                            };
+                            let text = if style == LineStyle::AssistantHeader {
+                                wrapped
+                            } else {
+                                format!("  {wrapped}")
+                            };
                             lines.push(RenderedLine {
-                                text: wrapped,
-                                style: if is_bold {
-                                    LineStyle::Bold
-                                } else {
-                                    LineStyle::Normal
-                                },
+                                text,
+                                style,
                                 entry_idx: None,
                             });
                         }
@@ -1021,14 +1060,35 @@ impl FeedView {
                     )?;
                 }
                 LineStyle::UserHeader => {
+                    let bar = if utf8 { "▌" } else { "|" };
                     queue!(
                         out,
                         SetForegroundColor(Color::Cyan),
-                        Print(format!("you {glyph} ")),
+                        Print(format!("{bar} you {glyph} ")),
                         ResetColor,
                         SetAttribute(Attribute::Bold),
                         Print(&line.text),
                         SetAttribute(Attribute::Reset)
+                    )?;
+                }
+                LineStyle::UserBody => {
+                    let bar = if utf8 { "▌" } else { "|" };
+                    queue!(
+                        out,
+                        SetForegroundColor(Color::Cyan),
+                        Print(format!("{bar}       ")),
+                        ResetColor,
+                        Print(&line.text)
+                    )?;
+                }
+                LineStyle::AssistantHeader => {
+                    let mark = if utf8 { "◆" } else { "*" };
+                    queue!(
+                        out,
+                        SetForegroundColor(Color::Green),
+                        Print(format!("{mark} ")),
+                        ResetColor,
+                        Print(&line.text)
                     )?;
                 }
             }
@@ -2564,5 +2624,21 @@ mod tests {
         assert_eq!(f1.chars().count(), 2);
         assert_ne!(f0, f1);
         assert!(orbit_glyphs(0, false).is_ascii());
+    }
+
+    #[test]
+    fn feed_view_distinguishes_user_prompts_from_assistant_responses() {
+        let mut view = FeedView::new();
+        view.push(FeedEntry::User {
+            text: "first line\nsecond line".to_string(),
+            expanded: false,
+        });
+        view.push(FeedEntry::Assistant {
+            text: "reply line 1\nreply line 2".to_string(),
+        });
+        let lines = view.build_lines(80, true);
+        assert!(lines.iter().any(|l| l.style == LineStyle::UserHeader));
+        assert!(lines.iter().any(|l| l.style == LineStyle::UserBody));
+        assert!(lines.iter().any(|l| l.style == LineStyle::AssistantHeader));
     }
 }
