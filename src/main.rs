@@ -67,11 +67,42 @@ fn main() {
     }
 
     if args.setup {
+        let target_provider = args
+            .provider
+            .clone()
+            .or_else(|| (args.prompt.len() == 1).then(|| args.prompt[0].clone()));
+        let non_interactive =
+            !io::stdin().is_terminal() || args.api_key.is_some() || args.model.is_some();
+        if let Some(provider) = target_provider.as_deref().filter(|_| non_interactive) {
+            match setup::setup_preset_non_interactive(
+                &mut config,
+                &path,
+                provider,
+                args.api_key.as_deref(),
+                args.model.as_deref(),
+            ) {
+                Ok(model) => {
+                    println!(
+                        "{}Saved '{}' ({}) to {}{}",
+                        ui::green(),
+                        provider,
+                        model,
+                        path.display(),
+                        ui::reset()
+                    );
+                    return;
+                }
+                Err(err) => {
+                    ui::error(&err);
+                    std::process::exit(1);
+                }
+            }
+        }
         if !io::stdin().is_terminal() {
-            eprintln!("setup needs an interactive terminal; edit the config instead");
+            eprintln!("setup needs an interactive terminal (or pass --provider NAME)");
             std::process::exit(1);
         }
-        match setup::setup_wizard(&mut config, &path, args.provider.as_deref()) {
+        match setup::setup_wizard(&mut config, &path, target_provider.as_deref()) {
             Ok(true) => return,
             Ok(false) => std::process::exit(1),
             Err(err) => {
@@ -540,12 +571,20 @@ fn switch_provider_items(config: &Config, current: &str) -> (Vec<String>, Vec<St
             continue;
         }
         let marker = if preset.id == current { "*" } else { " " };
+        let status = if preset.auth == Auth::None {
+            " [local]"
+        } else if presets::default_key_ref(Some(preset)).is_some() {
+            " [env]"
+        } else {
+            ""
+        };
         items.push(format!(
-            "{} {:<11} {:<9} {}",
+            "{} {:<11} {:<9} {}{}",
             marker,
             preset.id,
             preset.protocol.as_str(),
-            preset.label
+            preset.label,
+            status
         ));
         targets.push(preset.id.to_string());
     }
@@ -734,7 +773,7 @@ fn print_usage() {
     println!("USAGE:");
     println!("  smolkoda [OPTIONS] [PROMPT...]\n");
     println!("OPTIONS:");
-    println!("  --setup                 interactive provider setup");
+    println!("  --setup [PROVIDER]      configure a provider (or interactive wizard)");
     println!("  --list-providers        list presets and saved profiles");
     println!("  --provider NAME         preset or saved profile");
     println!("  --model MODEL           override the model");
@@ -911,5 +950,13 @@ mod tests {
         .unwrap();
         assert_eq!(ok.max_tokens, Some(128));
         assert_eq!(ok.temperature, Some(0.0));
+    }
+
+    #[test]
+    fn parse_args_supports_setup_with_positional_provider() {
+        let parsed = parse_args_from(["--setup", "opencode"].into_iter().map(str::to_string))
+            .expect("should parse --setup opencode");
+        assert!(parsed.setup);
+        assert_eq!(parsed.prompt, vec!["opencode".to_string()]);
     }
 }
