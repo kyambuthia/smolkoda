@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- Streamline provider setup for `opencode`, `openrouter`, and all built-in presets:
+  - Support direct `smolkoda --setup [PROVIDER]` (skipping the provider picker when a preset is named).
+  - Support non-interactive one-command setup with `--setup [PROVIDER] --api-key ... --model ...`.
+  - Show `[env]`, `[saved]`, and `[local]` readiness badges in setup and `/provider` pickers, and preserve existing keys on blank input.
+- Replace the dither loading bar with a 6×6 pixel-orbit loading animation above the prompt dock.
+
 ## 0.2.0
 
 - Add CI for formatting, Clippy, tests, and the declared Rust 1.88 MSRV.

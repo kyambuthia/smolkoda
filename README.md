@@ -46,7 +46,13 @@ Supporting modules:
 ## Provider setup
 
 Run `smolkoda --setup` and pick a preset or choose **custom** for any endpoint
-that speaks OpenAI Chat Completions or Anthropic Messages. Preset setup is a
+that speaks OpenAI Chat Completions or Anthropic Messages. You can also jump
+straight to a preset or configure it in one command:
+
+```bash
+smolkoda --setup opencode
+smolkoda --setup openrouter --api-key env:OPENROUTER_API_KEY --model anthropic/claude-sonnet-4.5
+``` Preset setup is a
 short flow: choose a provider, paste its API key when needed (the input stays
 hidden), then select a model. Presets fill in the endpoint automatically. If a
 provider's model list cannot be loaded, smolkoda offers its suggested models.
@@ -58,7 +64,7 @@ Built-in presets:
 
 | Hosted | Local | Compatible |
 |---|---|---|
-| Anthropic, OpenAI, OpenRouter, RunInfra | Ollama, LM Studio, vLLM, llama.cpp | Google Gemini, DeepSeek, xAI, Groq, Mistral, Cohere, Together, Fireworks, Cerebras, Moonshot, GitHub Models, Azure OpenAI |
+| Anthropic, OpenAI, OpenRouter, OpenCode Zen, RunInfra | Ollama, LM Studio, vLLM, llama.cpp | Google Gemini, DeepSeek, xAI, Groq, Mistral, Cohere, Together, Fireworks, Cerebras, Moonshot, GitHub Models, Azure OpenAI |
 
 Each profile stores its own protocol, base URL, model, auth style, headers, and
 API key. Add as many profiles as you like and switch with `/provider NAME`.
