@@ -418,6 +418,99 @@ pub fn setup_preset_non_interactive(
     Ok(chosen_model)
 }
 
+/// Configure and save a custom provider profile non-interactively from CLI flags.
+#[allow(clippy::too_many_arguments)]
+pub fn setup_custom_non_interactive(
+    config: &mut Config,
+    path: &Path,
+    name: &str,
+    base_url: &str,
+    protocol: Option<&str>,
+    auth: Option<&str>,
+    api_key: Option<&str>,
+    model: Option<&str>,
+) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("provider name cannot be empty".to_string());
+    }
+    let base_url = base_url.trim();
+    if base_url.is_empty() {
+        return Err("base URL cannot be empty".to_string());
+    }
+
+    let existing = config.providers.get(name);
+    let protocol = match protocol {
+        Some(raw) => Protocol::parse(raw)
+            .ok_or_else(|| format!("invalid protocol '{raw}' (expected openai or anthropic)"))?,
+        None => existing
+            .and_then(|p| p.protocol.as_deref())
+            .and_then(Protocol::parse)
+            .unwrap_or(Protocol::OpenAi),
+    };
+
+    let explicit_key = api_key
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(str::to_string);
+    let existing_key = existing
+        .and_then(|p| p.api_key.as_deref())
+        .filter(|k| !k.trim().is_empty())
+        .map(str::to_string);
+
+    let auth = match auth {
+        Some(raw) => Auth::parse(raw).ok_or_else(|| {
+            format!("invalid auth '{raw}' (expected bearer, api-key, x-api-key, or none)")
+        })?,
+        None => existing
+            .and_then(|p| p.auth.as_deref())
+            .and_then(Auth::parse)
+            .unwrap_or_else(|| {
+                if explicit_key.is_none()
+                    && existing_key.is_none()
+                    && crate::router::is_local_url(base_url)
+                {
+                    Auth::None
+                } else {
+                    Auth::Bearer
+                }
+            }),
+    };
+
+    let key = if auth == Auth::None {
+        String::new()
+    } else if let Some(raw) = explicit_key {
+        raw
+    } else if let Some(saved) = existing_key {
+        saved
+    } else {
+        return Err(format!(
+            "missing API key for '{name}'; pass --api-key or --auth none"
+        ));
+    };
+
+    let chosen_model = model
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .map(str::to_string)
+        .or_else(|| existing.and_then(|p| p.model.clone()))
+        .ok_or_else(|| format!("missing model for '{name}'; pass --model MODEL"))?;
+
+    let mut profile = existing.cloned().unwrap_or_default();
+    profile.preset = None;
+    profile.protocol = Some(protocol.as_str().to_string());
+    profile.base_url = Some(base_url.to_string());
+    profile.auth = Some(auth.as_str().to_string());
+    profile.api_key = Some(key);
+    profile.model = Some(chosen_model.clone());
+    profile.max_tokens_param = None;
+
+    config.providers.insert(name.to_string(), profile);
+    config.active = Some(name.to_string());
+    config::save_config(path, config)?;
+    Ok(chosen_model)
+}
+
 fn discover_models(
     base_url: &str,
     auth: Auth,
@@ -585,5 +678,55 @@ mod tests {
         let err = setup_preset_non_interactive(&mut config, &path, "openrouter", None, None)
             .expect_err("should fail if no key or env var");
         assert!(err.contains("openrouter") || err.contains("OPENROUTER_API_KEY"));
+    }
+
+    #[test]
+    fn non_interactive_custom_setup_saves_profile() {
+        let dir =
+            std::env::temp_dir().join(format!("smolkoda-custom-setup-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("config.json");
+        let mut config = Config::default();
+
+        let model = setup_custom_non_interactive(
+            &mut config,
+            &path,
+            "my-anthropic",
+            "https://proxy.example.com",
+            Some("anthropic"),
+            Some("x-api-key"),
+            Some("env:MY_PROXY_KEY"),
+            Some("claude-sonnet-4-5"),
+        )
+        .expect("custom setup should succeed");
+
+        assert_eq!(model, "claude-sonnet-4-5");
+        assert_eq!(config.active.as_deref(), Some("my-anthropic"));
+        let saved = config.providers.get("my-anthropic").expect("profile saved");
+        assert_eq!(saved.preset, None);
+        assert_eq!(saved.protocol.as_deref(), Some("anthropic"));
+        assert_eq!(saved.base_url.as_deref(), Some("https://proxy.example.com"));
+        assert_eq!(saved.auth.as_deref(), Some("x-api-key"));
+        assert_eq!(saved.api_key.as_deref(), Some("env:MY_PROXY_KEY"));
+        assert_eq!(saved.model.as_deref(), Some("claude-sonnet-4-5"));
+
+        // Local URL defaults to auth=none when no key or auth flag is passed.
+        let local_model = setup_custom_non_interactive(
+            &mut config,
+            &path,
+            "local-llm",
+            "http://localhost:11434/v1",
+            None,
+            None,
+            None,
+            Some("qwen2.5-coder"),
+        )
+        .expect("local custom setup should default to auth=none");
+        assert_eq!(local_model, "qwen2.5-coder");
+        let local = config.providers.get("local-llm").expect("local saved");
+        assert_eq!(local.protocol.as_deref(), Some("openai"));
+        assert_eq!(local.auth.as_deref(), Some("none"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

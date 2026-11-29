@@ -73,16 +73,32 @@ fn main() {
         let target_provider = chosen_provider
             .clone()
             .or_else(|| (!run_prompt.is_empty()).then(|| run_prompt.join("-")));
-        let non_interactive =
-            !io::stdin().is_terminal() || args.api_key.is_some() || args.model.is_some();
+        let non_interactive = !io::stdin().is_terminal()
+            || args.api_key.is_some()
+            || args.model.is_some()
+            || args.base_url.is_some();
         if let Some(provider) = target_provider.as_deref().filter(|_| non_interactive) {
-            match setup::setup_preset_non_interactive(
-                &mut config,
-                &path,
-                provider,
-                args.api_key.as_deref(),
-                args.model.as_deref(),
-            ) {
+            let result = if let Some(base_url) = args.base_url.as_deref() {
+                setup::setup_custom_non_interactive(
+                    &mut config,
+                    &path,
+                    provider,
+                    base_url,
+                    args.protocol.as_deref(),
+                    args.auth.as_deref(),
+                    args.api_key.as_deref(),
+                    args.model.as_deref(),
+                )
+            } else {
+                setup::setup_preset_non_interactive(
+                    &mut config,
+                    &path,
+                    provider,
+                    args.api_key.as_deref(),
+                    args.model.as_deref(),
+                )
+            };
+            match result {
                 Ok(model) => {
                     println!(
                         "{}Saved '{}' ({}) to {}{}",
@@ -92,35 +108,38 @@ fn main() {
                         path.display(),
                         ui::reset()
                     );
-                    return;
+                    if !args.test {
+                        return;
+                    }
+                    chosen_provider = config.active.clone();
+                    run_prompt.clear();
                 }
                 Err(err) => {
                     ui::error(&err);
                     std::process::exit(1);
                 }
             }
-        }
-        if !io::stdin().is_terminal() {
-            eprintln!("setup needs an interactive terminal (or pass --provider NAME)");
-            std::process::exit(1);
-        }
-        match setup::setup_wizard(&mut config, &path, target_provider.as_deref()) {
-            Ok(true) => {
-                if !args.test {
-                    let start_now = setup::ask("Start chatting now? (Y/n)", Some("y"));
-                    if matches!(start_now.as_deref(), Some("n") | Some("N") | Some("no")) {
-                        return;
+        } else {
+            if !io::stdin().is_terminal() {
+                eprintln!("setup needs an interactive terminal (or pass --provider NAME)");
+                std::process::exit(1);
+            }
+            match setup::setup_wizard(&mut config, &path, target_provider.as_deref()) {
+                Ok(true) => {
+                    if !args.test {
+                        let start_now = setup::ask("Start chatting now? (Y/n)", Some("y"));
+                        if matches!(start_now.as_deref(), Some("n") | Some("N") | Some("no")) {
+                            return;
+                        }
                     }
                     chosen_provider = config.active.clone();
                     run_prompt.clear();
-                } else {
-                    return;
                 }
-            }
-            Ok(false) => std::process::exit(1),
-            Err(err) => {
-                ui::error(&err);
-                std::process::exit(1);
+                Ok(false) => std::process::exit(1),
+                Err(err) => {
+                    ui::error(&err);
+                    std::process::exit(1);
+                }
             }
         }
     }
@@ -185,7 +204,19 @@ fn main() {
                 std::process::exit(1);
             }
         } else {
-            eprintln!("Set an API key env var or run: smolkoda --setup");
+            let preset_id = config
+                .providers
+                .get(&settings.name)
+                .and_then(|profile| profile.preset.as_deref())
+                .unwrap_or(&settings.name);
+            let env_hint = presets::find(preset_id)
+                .filter(|preset| !preset.env.is_empty())
+                .map(|preset| format!(" (e.g. {})", preset.env.join(", ")))
+                .unwrap_or_default();
+            ui::error(&format!(
+                "no API key for '{}' — set an env var{} or run: smolkoda --setup --provider {} --api-key ...",
+                settings.name, env_hint, settings.name
+            ));
             std::process::exit(1);
         }
     }
@@ -204,6 +235,23 @@ fn main() {
             std::process::exit(2);
         }
         if let Err(err) = looper.run_turn(&prompt) {
+            ui::error(&err);
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if !io::stdin().is_terminal() {
+        let mut piped = String::new();
+        if let Err(err) = io::Read::read_to_string(&mut io::stdin(), &mut piped) {
+            ui::error(&format!("failed to read stdin: {err}"));
+            std::process::exit(1);
+        }
+        if piped.trim().is_empty() {
+            ui::error("prompt cannot be empty");
+            std::process::exit(2);
+        }
+        if let Err(err) = looper.run_turn(piped.trim()) {
             ui::error(&err);
             std::process::exit(1);
         }
@@ -322,7 +370,10 @@ fn repl(looper: &mut Looper, config: &mut Config, path: &Path) {
             continue;
         }
         if line == "/test" {
-            match probe_connection(&looper.router) {
+            dock.suspend();
+            let result = probe_connection(&looper.router);
+            dock.resume(&looper.router.primary().model);
+            match result {
                 Ok(msg) => {
                     if dock.is_active() {
                         dock.push(ui::FeedEntry::Info {
@@ -423,13 +474,31 @@ fn repl(looper: &mut Looper, config: &mut Config, path: &Path) {
                 match argument.parse::<u64>() {
                     Ok(seconds @ 1..=60) => seconds,
                     _ => {
-                        ui::warn("Usage: /voice [seconds] (choose 1 to 60)");
+                        let msg = "Usage: /voice [seconds] (choose 1 to 60)";
+                        if dock.is_active() {
+                            dock.push(ui::FeedEntry::Info {
+                                text: msg.to_string(),
+                                is_error: true,
+                            });
+                        } else {
+                            ui::warn(msg);
+                        }
                         continue;
                     }
                 }
             };
-            if let Err(err) = voice::run(looper, config, seconds) {
-                ui::error(&err);
+            dock.suspend();
+            let result = voice::run(looper, config, seconds);
+            dock.resume(&looper.router.primary().model);
+            if let Err(err) = result {
+                if dock.is_active() {
+                    dock.push(ui::FeedEntry::Info {
+                        text: format!("error: {err}"),
+                        is_error: true,
+                    });
+                } else {
+                    ui::error(&err);
+                }
             }
             continue;
         }
@@ -559,7 +628,7 @@ fn repl(looper: &mut Looper, config: &mut Config, path: &Path) {
                     if dock.is_active() {
                         dock.push(ui::FeedEntry::Info { text, is_error });
                     } else if is_error {
-                        eprintln!("{text}");
+                        ui::error(text.strip_prefix("error: ").unwrap_or(&text));
                     } else {
                         println!("{text}");
                     }
@@ -591,13 +660,21 @@ fn repl(looper: &mut Looper, config: &mut Config, path: &Path) {
             continue;
         }
         if line == "/cost" {
+            let needs_fetch = !looper.router.usage().has_reported_cost;
+            if needs_fetch {
+                dock.suspend();
+            }
+            let text = cost_text(&looper.router);
+            if needs_fetch {
+                dock.resume(&looper.router.primary().model);
+            }
             if dock.is_active() {
                 dock.push(ui::FeedEntry::Info {
-                    text: cost_text(&looper.router),
+                    text,
                     is_error: false,
                 });
             } else {
-                print_cost(&looper.router);
+                println!("{text}");
             }
             continue;
         }
@@ -827,37 +904,31 @@ fn cost_text(router: &Router) -> String {
     lines.join("\n")
 }
 
-fn help_text() -> String {
-    [
-        "Commands",
-        "  /provider [name]  open provider picker or switch",
-        "  /setup [name]     run provider setup wizard",
-        "  /test             test the active provider connection",
-        "  /model [name]     choose a model or set its ID",
-        "  /cost             show session token usage and cost",
-        "  /config           show active route",
-        "  /voice [seconds]  record a prompt and speak the reply",
-        "  /clear            clear conversation",
-        "  /quit             quit",
-    ]
-    .join("\n")
-}
+const REPL_COMMANDS: &[&str] = &[
+    "  /provider [name]  open provider picker or switch",
+    "  /setup [name]     run provider setup wizard",
+    "  /test             test the active provider connection",
+    "  /model [name]     choose a model or set its ID",
+    "  /cost             show session token usage and cost",
+    "  /config           show active route",
+    "  /voice [seconds]  record a prompt and speak the reply",
+    "  /clear            clear conversation",
+    "  /help, /?         show this help",
+    "  /quit, /exit      quit",
+];
 
-fn print_cost(router: &Router) {
-    println!("{}", cost_text(router));
+fn help_text() -> String {
+    let mut lines = Vec::with_capacity(REPL_COMMANDS.len() + 1);
+    lines.push("Commands");
+    lines.extend_from_slice(REPL_COMMANDS);
+    lines.join("\n")
 }
 
 fn print_help() {
     println!("{}Commands{}", ui::bold(), ui::reset());
-    println!("  /provider [name]  open provider picker or switch");
-    println!("  /setup [name]     run provider setup wizard");
-    println!("  /test             test the active provider connection");
-    println!("  /model [name]     choose a model or set its ID");
-    println!("  /cost             show session token usage and cost");
-    println!("  /config           show active route");
-    println!("  /voice [seconds]  record a prompt and speak the reply");
-    println!("  /clear            clear conversation");
-    println!("  /quit             quit");
+    for line in REPL_COMMANDS {
+        println!("{line}");
+    }
 }
 
 fn print_usage() {
@@ -884,7 +955,8 @@ fn print_usage() {
     println!("  -V, --version           show version\n");
     println!("ENV:");
     println!("  SMOLKODA_PROVIDER, SMOLKODA_MODEL, SMOLKODA_BASE_URL");
-    println!("  SMOLKODA_API_KEY, SMOLKODA_PROTOCOL, SMOLKODA_CONFIG");
+    println!("  SMOLKODA_API_KEY, SMOLKODA_PROTOCOL, SMOLKODA_AUTH, SMOLKODA_CONFIG");
+    println!("  SMOLKODA_MAX_TOKENS, SMOLKODA_TEMPERATURE, SMOLKODA_TIMEOUT, SMOLKODA_MAX_STEPS");
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -921,7 +993,13 @@ fn parse_args_from(mut iter: impl Iterator<Item = String>) -> Result<Args, Strin
             }
             "--config" => args.config = Some(next_value(&mut iter, "--config")?),
             _ => {
-                if let Some(value) = arg.strip_prefix("--provider=") {
+                if let Some(value) = arg.strip_prefix("--setup=") {
+                    if value.trim().is_empty() {
+                        return Err("--setup= needs a provider name".to_string());
+                    }
+                    args.setup = true;
+                    args.provider = Some(value.to_string());
+                } else if let Some(value) = arg.strip_prefix("--provider=") {
                     args.provider = Some(value.to_string());
                 } else if let Some(value) = arg.strip_prefix("--model=") {
                     args.model = Some(value.to_string());
@@ -1055,5 +1133,16 @@ mod tests {
             .expect("should parse --setup opencode");
         assert!(parsed.setup);
         assert_eq!(parsed.prompt, vec!["opencode".to_string()]);
+    }
+
+    #[test]
+    fn parse_args_supports_setup_equals_provider() {
+        let parsed = parse_args_from(["--setup=opencode"].into_iter().map(str::to_string))
+            .expect("should parse --setup=opencode");
+        assert!(parsed.setup);
+        assert_eq!(parsed.provider.as_deref(), Some("opencode"));
+        assert!(parsed.prompt.is_empty());
+
+        assert!(parse_args_from(["--setup="].into_iter().map(str::to_string)).is_err());
     }
 }
