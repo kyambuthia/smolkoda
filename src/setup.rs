@@ -30,42 +30,50 @@ pub fn setup_wizard(
     );
     println!("{}Config: {}{}\n", ui::dim(), path.display(), ui::reset());
 
-    let items = provider_items(config);
-    let active_index = config.active.as_deref().and_then(|name| {
-        let preset = config
-            .providers
-            .get(name)
-            .and_then(|profile| profile.preset.as_deref())
-            .unwrap_or(name);
-        PRESETS.iter().position(|candidate| candidate.id == preset)
-    });
-    let default_index = preferred_id
+    let direct_preset_choice = preferred_id
         .and_then(|id| PRESETS.iter().position(|preset| preset.id == id))
-        .or_else(|| {
-            PRESETS
-                .iter()
-                .position(|preset| presets::default_key_ref(Some(preset)).is_some())
-        })
-        .or(active_index)
-        .unwrap_or(0);
-    let choice = if ui::can_select() {
-        match ui::select("Choose a provider", &items, default_index) {
-            Some(index) if index == PRESETS.len() => "0".to_string(),
-            Some(index) => (index + 1).to_string(),
-            None => return Ok(false),
-        }
+        .map(|index| (index + 1).to_string());
+
+    let choice = if let Some(choice) = direct_preset_choice {
+        choice
     } else {
-        for (index, item) in items.iter().enumerate() {
-            if index == PRESETS.len() {
-                println!("   0. {item}");
-            } else {
-                println!("  {:2}. {item}", index + 1);
+        let items = provider_items(config);
+        let active_index = config.active.as_deref().and_then(|name| {
+            let preset = config
+                .providers
+                .get(name)
+                .and_then(|profile| profile.preset.as_deref())
+                .unwrap_or(name);
+            PRESETS.iter().position(|candidate| candidate.id == preset)
+        });
+        let default_index = preferred_id
+            .and_then(|id| PRESETS.iter().position(|preset| preset.id == id))
+            .or_else(|| {
+                PRESETS
+                    .iter()
+                    .position(|preset| presets::default_key_ref(Some(preset)).is_some())
+            })
+            .or(active_index)
+            .unwrap_or(0);
+        if ui::can_select() {
+            match ui::select("Choose a provider", &items, default_index) {
+                Some(index) if index == PRESETS.len() => "0".to_string(),
+                Some(index) => (index + 1).to_string(),
+                None => return Ok(false),
             }
-        }
-        let default_choice = (default_index + 1).to_string();
-        match ask("Provider", Some(&default_choice)) {
-            Some(choice) => choice,
-            None => return Ok(false),
+        } else {
+            for (index, item) in items.iter().enumerate() {
+                if index == PRESETS.len() {
+                    println!("   0. {item}");
+                } else {
+                    println!("  {:2}. {item}", index + 1);
+                }
+            }
+            let default_choice = (default_index + 1).to_string();
+            match ask("Provider", Some(&default_choice)) {
+                Some(choice) => choice,
+                None => return Ok(false),
+            }
         }
     };
 
@@ -151,6 +159,12 @@ pub fn setup_wizard(
             );
         }
         let base_url = preset.base_url.to_string();
+        let existing_key = preferred_profile
+            .as_deref()
+            .and_then(|name| config.providers.get(name))
+            .and_then(|profile| profile.api_key.as_deref())
+            .filter(|raw| !raw.trim().is_empty())
+            .map(str::to_string);
         let key = if preset.auth == Auth::None {
             println!("{}No API key needed.{}", ui::dim(), ui::reset());
             String::new()
@@ -162,8 +176,16 @@ pub fn setup_wizard(
                 ui::reset()
             );
             key_ref
+        } else if let Some(saved) = existing_key {
+            match ask_secret("Paste API key (hidden; Enter keeps existing)", None) {
+                Some(value) if value.is_empty() => saved,
+                Some(value) => value,
+                None => return Ok(false),
+            }
         } else {
-            match ask_secret("Paste API key (hidden; or env:VAR)", None) {
+            let env_hint = preset.env.first().copied().unwrap_or("VAR");
+            let prompt = format!("Paste API key (hidden; or env:{env_hint})");
+            match ask_secret(&prompt, None) {
                 Some(value) => value,
                 None => return Ok(false),
             }
@@ -292,11 +314,26 @@ fn provider_items(config: &Config) -> Vec<String> {
             } else {
                 ""
             };
+            let status = if preset.auth == Auth::None {
+                " [local]"
+            } else if presets::default_key_ref(Some(preset)).is_some() {
+                " [env]"
+            } else if config
+                .providers
+                .get(preset.id)
+                .and_then(|profile| profile.api_key.as_deref())
+                .is_some_and(|key| !key.trim().is_empty())
+            {
+                " [saved]"
+            } else {
+                ""
+            };
             format!(
-                "{:<11} {:<9} {}{}",
+                "{:<11} {:<9} {}{}{}",
                 preset.id,
                 preset.protocol.as_str(),
                 preset.label,
+                status,
                 active
             )
         })
@@ -306,6 +343,70 @@ fn provider_items(config: &Config) -> Vec<String> {
         "custom", "compatible", "Any OpenAI- or Anthropic-compatible endpoint"
     ));
     items
+}
+
+/// Configure and save a built-in preset non-interactively from CLI flags/env.
+pub fn setup_preset_non_interactive(
+    config: &mut Config,
+    path: &Path,
+    provider: &str,
+    api_key: Option<&str>,
+    model: Option<&str>,
+) -> Result<String, String> {
+    let preset = presets::find(provider)
+        .ok_or_else(|| format!("unknown preset '{provider}'; run --list-providers to see presets"))?;
+
+    let existing_key = config
+        .providers
+        .get(preset.id)
+        .and_then(|p| p.api_key.as_deref())
+        .filter(|k| !k.trim().is_empty())
+        .map(str::to_string);
+
+    let key = if preset.auth == Auth::None {
+        String::new()
+    } else if let Some(raw) = api_key.filter(|k| !k.trim().is_empty()) {
+        raw.trim().to_string()
+    } else if let Some(key_ref) = presets::default_key_ref(Some(preset)) {
+        key_ref
+    } else if let Some(saved) = existing_key {
+        saved
+    } else {
+        let env_hint = preset.env.first().copied().unwrap_or("API_KEY");
+        return Err(format!(
+            "missing API key for '{}'; pass --api-key or set {env_hint}",
+            preset.id
+        ));
+    };
+
+    let chosen_model = model
+        .filter(|m| !m.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            config
+                .providers
+                .get(preset.id)
+                .and_then(|p| p.model.clone())
+        })
+        .unwrap_or_else(|| preset.default_model.to_string());
+
+    let mut profile = config
+        .providers
+        .get(preset.id)
+        .cloned()
+        .unwrap_or_default();
+    profile.preset = Some(preset.id.to_string());
+    profile.base_url = Some(preset.base_url.to_string());
+    profile.model = Some(chosen_model.clone());
+    profile.api_key = Some(key);
+    profile.protocol = None;
+    profile.auth = None;
+    profile.max_tokens_param = None;
+
+    config.providers.insert(preset.id.to_string(), profile);
+    config.active = Some(preset.id.to_string());
+    config::save_config(path, config)?;
+    Ok(chosen_model)
 }
 
 fn discover_models(
@@ -435,5 +536,48 @@ fn ask_secret(prompt: &str, default: Option<&str>) -> Option<String> {
         Some(default.unwrap_or("").to_string())
     } else {
         Some(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_interactive_setup_saves_preset_with_explicit_key_and_model() {
+        let dir = std::env::temp_dir().join(format!(
+            "smolkoda-setup-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("config.json");
+        let mut config = Config::default();
+
+        let model = setup_preset_non_interactive(
+            &mut config,
+            &path,
+            "opencode",
+            Some("env:OPENCODE_API_KEY"),
+            Some("mimo-v2.6-flash-free"),
+        )
+        .expect("opencode setup should succeed");
+
+        assert_eq!(model, "mimo-v2.6-flash-free");
+        assert_eq!(config.active.as_deref(), Some("opencode"));
+        let saved = config.providers.get("opencode").expect("profile saved");
+        assert_eq!(saved.preset.as_deref(), Some("opencode"));
+        assert_eq!(saved.api_key.as_deref(), Some("env:OPENCODE_API_KEY"));
+        assert_eq!(saved.model.as_deref(), Some("mimo-v2.6-flash-free"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_interactive_setup_errors_without_key_for_hosted_preset() {
+        let path = std::env::temp_dir().join("smolkoda-unused-config.json");
+        let mut config = Config::default();
+        let err = setup_preset_non_interactive(&mut config, &path, "openrouter", None, None)
+            .expect_err("should fail if no key or env var");
+        assert!(err.contains("openrouter") || err.contains("OPENROUTER_API_KEY"));
     }
 }
